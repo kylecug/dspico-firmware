@@ -5,9 +5,15 @@ on:
     branches: [ingame-menu]
   workflow_dispatch:
     inputs:
-      rom_bytes:
-        description: "Exact size in bytes of the real default.nds (the placeholder gets the same)"
-        default: "262144"
+      default_bytes:
+        description: "Exact size in bytes of the real default.nds"
+        default: "557056"
+      dsimode_bytes:
+        description: "Exact size in bytes of the real dsimode.nds (WRFU Tester v0.60: 1033216)"
+        default: "1033216"
+      payload_bytes:
+        description: "Exact size in bytes of the real uartBufv060.bin"
+        default: "16228"
 
 jobs:
   build:
@@ -20,19 +26,25 @@ jobs:
       - name: Install toolchain
         run: sudo apt-get update && sudo apt-get install -y cmake gcc-arm-none-eabi build-essential
 
-      # The real boot ROM holds the Blowfish keys and must not be committed or published:
-      # a placeholder of the same size is built in, made of words nobody could mistake for
-      # anything else. tools/firmware/splice_rom.py of dspico-workspace puts the real ROM
-      # into the uf2 on the user's own machine. The size has to be exact, it is part of the code.
-      - name: Placeholder ROM
+      # The boot ROM holds the Blowfish keys and dsimode.nds is a Nintendo rom: neither may be
+      # committed or published. Placeholders of the same size are built in, made of words nobody
+      # could mistake for anything else, and tools/firmware/splice_rom.py of dspico-workspace puts
+      # the real files into the uf2 on the user's own machine. The sizes have to be exact, they
+      # are part of the code. The firmware is built with WRFUxxed, as the user's own is.
+      - name: Placeholders
         run: |
-          BYTES="${{ github.event.inputs.rom_bytes || '262144' }}"
-          python3 - "$BYTES" <<'PY'
+          python3 - "${{ github.event.inputs.default_bytes || '557056' }}" "${{ github.event.inputs.dsimode_bytes || '1033216' }}" "${{ github.event.inputs.payload_bytes || '16228' }}" <<'PY'
           import struct, sys
-          n = int(sys.argv[1])
-          assert n % 4 == 0, "the rom size is a multiple of 4"
-          open("roms/default.nds", "wb").write(b"".join(struct.pack("<I", (i * 2654435761 + 0x50) & 0xFFFFFFFF) for i in range(n // 4)))
+          def ph(n, seed):
+              assert n % 4 == 0, "sizes are a multiple of 4"
+              return b"".join(struct.pack("<I", (i * 2654435761 + seed) & 0xFFFFFFFF) for i in range(n // 4))
+          d, s, p = (int(x) for x in sys.argv[1:4])
+          open("roms/default.nds", "wb").write(ph(d, 0x50))
+          open("roms/dsimode.nds", "wb").write(ph(s, 0x51))
+          open("data/uartBufv060.bin", "wb").write(ph(p, 0x52))
           PY
+          sed -i 's/^\(\s*\)#DSPICO_ENABLE_WRFUXXED/\1DSPICO_ENABLE_WRFUXXED/' CMakeLists.txt
+          grep -n "DSPICO_ENABLE_WRFUXXED" CMakeLists.txt
 
       - name: Build
         run: |
@@ -49,16 +61,17 @@ jobs:
             echo
             ls -l build/*.map || true
             echo '```'
-            echo "placeholder ROM: $(stat -c %s roms/default.nds) bytes"
-            arm-none-eabi-nm -S build/DSpico.elf | grep -E " (gDefaultRom|gDefaultRomSize)$"
+            ls -l roms/*.nds data/*.bin
           } | tee -a "$GITHUB_STEP_SUMMARY"
           arm-none-eabi-nm -S --size-sort build/DSpico.elf | tail -25 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: ROM layout
         run: |
-          arm-none-eabi-nm build/DSpico.elf | awk '$3=="gDefaultRom"{print "gDefaultRom=0x"$1}' > build/rom-layout.txt
-          echo "size=$(stat -c %s roms/default.nds)" >> build/rom-layout.txt
-          cat build/rom-layout.txt
+          for pair in gDefaultRom:roms/default.nds gDsiRom:roms/dsimode.nds gWrfuxxedPayload:data/uartBufv060.bin; do
+            sym=${pair%%:*}; file=${pair#*:}
+            addr=$(arm-none-eabi-nm build/DSpico.elf | awk -v s=$sym '$3==s{print $1}')
+            echo "$sym=0x$addr,$(stat -c %s $file)"
+          done | tee build/rom-layout.txt
 
       - uses: actions/upload-artifact@v4
         with:
