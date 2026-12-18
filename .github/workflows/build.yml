@@ -1,0 +1,56 @@
+name: Build firmware
+
+on:
+  push:
+    branches: [ingame-menu]
+  workflow_dispatch:
+    inputs:
+      rom_kib:
+        description: "Size of the placeholder boot ROM (KiB), set it to the real bootloader size"
+        default: "256"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake gcc-arm-none-eabi build-essential
+
+      # The real boot ROM holds the Blowfish keys and must not be committed: a zero filled
+      # placeholder is used. Code, RAM use and the build itself are as with the real ROM;
+      # the flash use is code + the size of the real ROM.
+      - name: Placeholder ROMs
+        run: |
+          KIB="${{ github.event.inputs.rom_kib || '256' }}"
+          head -c $((KIB*1024)) /dev/zero > roms/default.nds
+
+      - name: Build
+        run: |
+          export PICO_SDK_PATH="$PWD/pico-sdk" CMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -B build .
+          cmake --build build -j"$(nproc)"
+
+      - name: Memory report
+        run: |
+          {
+            echo '## Memory'
+            echo '```'
+            arm-none-eabi-size -A build/DSpico.elf
+            echo
+            grep -E "^(FLASH|RAM|SCRATCH_X|SCRATCH_Y)" -A0 build/DSpico.map | head || true
+            echo '```'
+            echo "placeholder ROM: $(stat -c %s roms/default.nds) bytes"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          arm-none-eabi-nm -S --size-sort build/DSpico.elf | tail -25 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSpico-build
+          path: |
+            build/DSpico.uf2
+            build/DSpico.elf
+            build/DSpico.map
