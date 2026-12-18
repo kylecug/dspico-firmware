@@ -35,6 +35,8 @@ add_executable(DSpico
   src/ntrCardRomGameNoScramble.c
   src/ntrCardRomGameNoScramble.h
   src/ntrCardRomGameSd.cpp
+  src/ntrCardRomGameIgm.cpp
+  src/ntrCardRomGameIgm.h
   src/ntrCardRomGameR4.cpp
   src/ntrCardRomGameUsb.cpp
   src/ntrCardRomGameUsb.h

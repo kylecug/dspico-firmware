@@ -41,6 +41,12 @@ typedef enum
 #define WRITE_SD_DATA_IS_LAST_FLAG          1
 #define WRITE_SD_DATA_FLAGS_MASK            (WRITE_SD_DATA_IS_FIRST_FLAG | WRITE_SD_DATA_IS_LAST_FLAG)
 
+// custom game mode commands for the in-game menu (ntrCardRomGameIgm.cpp)
+#define NTR_CMD_ID_GAME_IGM_STORE           0xC0
+#define NTR_CMD_ID_GAME_IGM_FETCH           0xC1
+#define NTR_CMD_ID_GAME_IGM_REGION          0xC2
+#define NTR_CMD_ID_GAME_IGM_INFO            0xC8
+
 // custom game mode commands for USB
 #define NTR_CMD_ID_GAME_USB_COMMAND         0xE8
 #define NTR_CMD_ID_GAME_USB_WRITE_DATA      0xE9

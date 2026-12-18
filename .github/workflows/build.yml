@@ -41,7 +41,7 @@ jobs:
             echo '```'
             arm-none-eabi-size -A build/DSpico.elf
             echo
-            grep -E "^(FLASH|RAM|SCRATCH_X|SCRATCH_Y)" -A0 build/DSpico.map | head || true
+            ls -l build/*.map || true
             echo '```'
             echo "placeholder ROM: $(stat -c %s roms/default.nds) bytes"
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -53,4 +53,4 @@ jobs:
           path: |
             build/DSpico.uf2
             build/DSpico.elf
-            build/DSpico.map
+            build/DSpico.elf.map

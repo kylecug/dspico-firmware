@@ -3,6 +3,7 @@
 #include "r4.h"
 #include "ntrCardRom.h"
 #include "ntrCardRomGameNoScramble.h"
+#include "ntrCardRomGameIgm.h"
 
 static u8 sSdSectorBuf[1024];
 static u32 sCurSdSector = 0xFFFFFFFF;
@@ -65,7 +66,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
         }
     }
 
-    ntrc_writeWord(pio, sdReady ? 1 : 0);
+    ntrc_writeWord(pio, sdReady ? (1 | IGM_PROBE_BITS) : 0);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 
     if (sWriteBusy && sdReady && sNextWriteBlockQueued)

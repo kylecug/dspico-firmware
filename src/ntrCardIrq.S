@@ -184,9 +184,16 @@ gGameNoScrambleCmd0HandlerTable:
     .word ntrc_gameNoScrambleCmd0Dummy //BE
 #endif
     .word ntrc_gameNoScrambleCmd0Dummy //BF
-    //C0-DF
-.rept 32
-    .word ntrc_gameNoScrambleCmd0Dummy
+    //C0-DF, the in-game menu takes C0, C1, C2 and C8
+    .word ntrc_igmStoreCmd0 //C0
+    .word ntrc_igmFetchCmd0 //C1
+    .word ntrc_igmRegionCmd0 //C2
+.rept 5
+    .word ntrc_gameNoScrambleCmd0Dummy //C3-C7
+.endr
+    .word ntrc_igmInfoCmd0 //C8
+.rept 23
+    .word ntrc_gameNoScrambleCmd0Dummy //C9-DF
 .endr
     .word ntrc_gameNoScrambleCmd0Dummy //E0
     .word ntrc_gameNoScrambleCmd0Dummy //E1
@@ -299,9 +306,16 @@ gGameNoScrambleCmd1HandlerTable:
     .word ntrc_gameNoScrambleCmd1Unknown //BE
 #endif
     .word ntrc_gameNoScrambleCmd1Unknown //BF
-    //C0-DF
-.rept 32
-    .word ntrc_gameNoScrambleCmd1Unknown
+    //C0-DF, the in-game menu takes C0, C1, C2 and C8
+    .word ntrc_igmStoreCmd1 //C0
+    .word ntrc_igmFetchCmd1 //C1
+    .word ntrc_igmRegionCmd1 //C2
+.rept 5
+    .word ntrc_gameNoScrambleCmd1Unknown //C3-C7
+.endr
+    .word ntrc_igmInfoCmd1 //C8
+.rept 23
+    .word ntrc_gameNoScrambleCmd1Unknown //C9-DF
 .endr
     .word ntrc_gameNoScrambleCmd1Unknown //E0
     .word ntrc_gameNoScrambleCmd1Unknown //E1
