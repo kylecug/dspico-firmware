@@ -9,7 +9,8 @@
 //   C1 FETCH   DSpico -> DS, 512 bytes.  A = region | block
 //   C2 REGION  request.                  A = region(23..20) | op(19..16)     B = length
 //                                        op 0 = clear, op 1 = commit the first B bytes
-//   C8 INFO    DSpico -> DS, 16 bytes: { state<<24 | error<<16 | commits, length, crc32, 0 }
+//   C8 INFO    DSpico -> DS, 4 bytes.    A = word index (low 8 bits):
+//                                        0: state<<24 | error<<16 | commits, 1: length, 2: crc32
 // Heavy work (the checks of a commit) is left to the main loop: the handlers run in
 // the pio irq and only move 512 bytes at most.
 
@@ -151,14 +152,18 @@ extern "C" void __time_critical_func(ntrc_igmRegionCmd1)(ntr_rom_emu_t* romEmu, 
 // -------------------------------------------------------------------- INFO
 extern "C" void __time_critical_func(ntrc_igmInfoCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
-    // more than the pio fifo holds, so it goes out by dma
-    static u32 sInfo[4];
-    sInfo[0] = ((u32)sState << 24) | ((u32)sError << 16) | sCommits;
-    sInfo[1] = sLength;
-    sInfo[2] = sCrc;
-    sInfo[3] = 0;
-    ntrc_beginWrite(pio, 16);
-    ntrc_dmaToBus(sInfo, 16);
+    // one word, like the sd status poll: a transfer on the card bus is 4 bytes or
+    // 512 and up, nothing in between
+    u32 value;
+    switch (word & 0xFF)
+    {
+        case 0: value = ((u32)sState << 24) | ((u32)sError << 16) | sCommits; break;
+        case 1: value = sLength; break;
+        case 2: value = sCrc; break;
+        default: value = 0; break;
+    }
+    ntrc_beginWrite(pio, 4);
+    ntrc_writeWord(pio, value);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
 
