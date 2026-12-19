@@ -55,6 +55,7 @@ int main(int argc, char** argv)
         uint32_t q = igm_txt_line(&font, &src, p, IGM_TEXT_W, line);
         if (q <= p) { printf("no progress at %u\n", p); return 1; }
         uint32_t back = igm_prev_line(&font, &src, q, IGM_TEXT_W);
+        if (back < start) back = start; // as guide_prev of SuperFW does
         if (back != p) { if (bad++ < 5) printf("prev_line(%u) = %u, expected %u\n", q, back, p); }
         p = q; n++;
     }
