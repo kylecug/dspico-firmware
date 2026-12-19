@@ -55,15 +55,40 @@ static volatile u8 sLogHead, sLogTail;
 static u32 sLogStage[128] __attribute__((aligned(4)));
 static FIL sLogFile;
 
+// While the main loop works on a request (the sd card, the layout) the watchdog is armed: when it hangs the chip is
+// reset after two seconds, and where it was stays in scratch 1 (the step of the work) and 2 (the step of a log write)
+// to be told in the log after the start.
+#define STEP(n) (watchdog_hw->scratch[1] = (n))
+#define LOGSTEP(n) (watchdog_hw->scratch[2] = (n))
+
+static void watchdogArm(void)
+{
+    psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
+    watchdog_hw->load = 2000 * 1000 * 2; // two seconds (the counter counts down by two a tick on the rp2040)
+    watchdog_hw->ctrl |= WATCHDOG_CTRL_ENABLE_BITS;
+}
+
+static void watchdogDisarm(void)
+{
+    watchdog_hw->ctrl &= ~WATCHDOG_CTRL_ENABLE_BITS;
+}
+
 static void logAppend(const char* line)
 {
     if (!sIsSdCardMounted)
         return;
+    LOGSTEP(1);
     if (f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_OPEN_APPEND) != FR_OK)
+    {
+        LOGSTEP(0);
         return;
+    }
+    LOGSTEP(2);
     UINT written;
     f_write(&sLogFile, line, (UINT)strlen(line), &written);
+    LOGSTEP(3);
     f_close(&sLogFile);
+    LOGSTEP(0);
 }
 
 static void igmLog(const char* fmt, ...)
@@ -305,6 +330,7 @@ static void draw(void)
 
 static void fail(u8 error)
 {
+    watchdogDisarm();
     igmLog("fail %u", (unsigned)error);
     closeFile();
     sError = error;
@@ -313,8 +339,11 @@ static void fail(u8 error)
 
 static void doOpen(void)
 {
+    watchdogArm();
+    STEP(0x10);
     closeFile();
     igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
+    STEP(0x11);
     const char* magic = (const char*)sOpenBuf;
     if (memcmp(magic, "IGMS", 4) != 0)
         return fail(IGM_VE_PARAM);
@@ -322,7 +351,9 @@ static void doOpen(void)
     path[512 - 9] = 0;
     if (!sFontOk && !(sFontOk = igm_font_open(&sFont, gIgmFont, (u32)gIgmFontSize)))
         return fail(IGM_VE_PARAM);
+    STEP(0x12);
     igmLog("font ok: %u glyphs", (unsigned)sFont.count);
+    STEP(0x13);
     if (!sIsSdCardMounted)
         return fail(IGM_VE_NOSD);
     // a drive prefix ("fat:/x" of libfat, "sd:/x") is not what FatFs knows: the path from the first slash on
@@ -335,7 +366,9 @@ static void doOpen(void)
             break;
         }
     }
+    STEP(0x14);
     FRESULT openResult = f_open(&sFile, shortPath, FA_READ);
+    STEP(0x15);
     igmLog("f_open '%s' -> %d", shortPath, (int)openResult);
     if (openResult != FR_OK)
         return fail(IGM_VE_NOFILE);
@@ -353,7 +386,9 @@ static void doOpen(void)
     sSrc.getb = getByte;
     sSrc.ctx = nullptr;
     sSrc.len = f_size(&sFile);
+    STEP(0x16);
     igmLog("read %u bytes, size %u, utf8 ok", (unsigned)read, (unsigned)sSrc.len);
+    STEP(0x17);
     sStart = (read >= 3 && sWindow[0] == 0xEF && sWindow[1] == 0xBB && sWindow[2] == 0xBF) ? 3 : 0;
     sTop = sStart;
     const char* base = path;
@@ -362,11 +397,16 @@ static void doOpen(void)
             base = p + 1;
     strncpy(sName, base, sizeof(sName) - 1);
     sName[sizeof(sName) - 1] = 0;
+    STEP(0x18);
     igmLog("drawing the first page, sp %08X", (unsigned)stackPointer());
+    STEP(0x19);
     draw();
+    STEP(0x1A);
     igmLog("drawn: next %u", (unsigned)sView.next);
+    STEP(0x1B);
     sError = IGM_VE_OK;
     sState = IGM_VIEW_READY;
+    watchdogDisarm();
 }
 
 static u32 prevLine(u32 off)
@@ -377,6 +417,8 @@ static u32 prevLine(u32 off)
 
 static void doMove(void)
 {
+    watchdogArm();
+    STEP(0x30);
     const u32 move = sMove, arg = sMoveArg;
     igmLog("move %u arg %u, top %u", (unsigned)move, (unsigned)arg, (unsigned)sTop);
     const u32 len = sSrc.len;
@@ -428,9 +470,12 @@ static void doMove(void)
         default:
             break; // a redraw
     }
+    STEP(0x31);
     draw();
+    STEP(0x32);
     igmLog("moved: top %u next %u", (unsigned)sTop, (unsigned)sView.next);
     sState = IGM_VIEW_READY;
+    watchdogDisarm();
 }
 
 // A line every half second while there is a session or something came: the firmware is alive, and what it got.
@@ -481,7 +526,12 @@ extern "C" void ntrc_igmInstallFaultHandler(void)
 // After the start: when the last stop was a fault, the log says where
 extern "C" void ntrc_igmBootReport(void)
 {
-    if (watchdog_hw->scratch[0] == IGM_FAULT_MAGIC)
+    if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
+    {
+        igmLog("RESET BY THE WATCHDOG: step %02X, log step %u", (unsigned)watchdog_hw->scratch[1],
+            (unsigned)watchdog_hw->scratch[2]);
+    }
+    else if (watchdog_hw->scratch[0] == IGM_FAULT_MAGIC)
     {
         igmLog("RESET AFTER A FAULT: pc %08X lr %08X r0 %08X", (unsigned)watchdog_hw->scratch[1],
             (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
