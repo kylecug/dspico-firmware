@@ -31,6 +31,9 @@ extern "C" const u8 gIgmFontSize[];
 #define PAGE_BLOCKS     (IGM_PAGE_BYTES / 512)
 #define WINDOW_SIZE     1024
 
+// ---- how many of each command came, what the last status answer was: the heartbeat tells them
+static volatile u32 sCntOpen, sCntView, sCntStatus, sCntPage, sCntClose, sCntLog, sLastStatus;
+
 static u8 sPage[IGM_PAGE_BYTES] __attribute__((aligned(4)));
 static u32 sOpenBuf[512 / 4] __attribute__((aligned(4)));
 static u8 sWindow[WINDOW_SIZE];
@@ -118,9 +121,6 @@ extern "C" void __time_critical_func(ntrc_igmLogCmd1)(ntr_rom_emu_t* romEmu, u32
 {
     ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, sLogStage, 512, logPayloadComplete);
 }
-
-// ---- how many of each command came, what the last status answer was: the heartbeat tells them
-static volatile u32 sCntOpen, sCntView, sCntStatus, sCntPage, sCntClose, sCntLog, sLastStatus;
 
 static u32 stackPointer(void)
 {
