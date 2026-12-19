@@ -9,6 +9,7 @@
 #define IGM_PROTOCOL_VERSION    1
 #define IGM_CAP_BACKUP          (1u << 4)
 #define IGM_CAP_VIEW            (1u << 5)
+#define IGM_CAP_LOG             (1u << 6)
 
 /// @brief What the card id poll (E4) adds to its answer once the sd card is ready.
 ///        Bit 0 stays the ready flag the existing clients test (any nonzero answer
@@ -16,7 +17,7 @@
 ///        capabilities. A firmware without this never sets the upper bits, so the
 ///        DS only sends the commands below after it saw them: an unknown command
 ///        stops the card until it is reset.
-#define IGM_PROBE_BITS          ((0x4947u << 16) | (IGM_PROTOCOL_VERSION << 8) | IGM_CAP_BACKUP | IGM_CAP_VIEW)
+#define IGM_PROBE_BITS          ((0x4947u << 16) | (IGM_PROTOCOL_VERSION << 8) | IGM_CAP_BACKUP | IGM_CAP_VIEW | IGM_CAP_LOG)
 
 #define IGM_REGION_COUNT        1
 #define IGM_BLOCK_SIZE          512

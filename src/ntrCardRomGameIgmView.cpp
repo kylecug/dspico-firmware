@@ -5,6 +5,9 @@
 #include "ntrCardRomGameNoScramble.h"
 #include "ntrCardRomGameIgmView.h"
 #include "igm/igmText.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include "pico/time.h"
 
 // Commands (the first byte of the command, the rest of the first word is argument A, the second word B):
 //   C3 OPEN    DS -> DSpico, 512 bytes: 'IGMS', flags (u32), the path of the file (UTF-8, zero ended, from byte 8)
@@ -13,6 +16,8 @@
 //              line, 2: offset of the line after the last, 3: percent<<24 | length in KiB (up to 24 bits)
 //   C6 PAGE    DSpico -> DS, 512 bytes.  A = block (0..47) of the screen: 4 bits a pixel in the order of the tiles
 //   C7 CLOSE   request.
+//   C9 LOG     DS -> DSpico, 512 bytes (the first 64 are used): 'IGML', n (<= 14), n words. Written to igm.log on the sd card
+//              by the main loop, as a line of hex words.
 // Everything that takes time is left to the main loop; the handlers run in the pio irq.
 
 extern bool sIsSdCardMounted;
@@ -35,6 +40,86 @@ static igm_src_t sSrc;
 static igm_view_t sView;
 static u32 sStart, sTop;
 static char sName[64];
+
+// ---- the log: what the DS sends (C9) and what this side does, appended to 0:/igm.log by the main loop
+extern "C" char __bss_end__;
+static u32 sLogRing[16][16];
+static volatile u8 sLogHead, sLogTail;
+static u32 sLogStage[128] __attribute__((aligned(4)));
+static FIL sLogFile;
+
+static void logAppend(const char* line)
+{
+    if (!sIsSdCardMounted)
+        return;
+    if (f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_OPEN_APPEND) != FR_OK)
+        return;
+    UINT written;
+    f_write(&sLogFile, line, (UINT)strlen(line), &written);
+    f_close(&sLogFile);
+}
+
+static void igmLog(const char* fmt, ...)
+{
+    char text[176];
+    int n = snprintf(text, sizeof(text), "%8u fw: ", (unsigned)(time_us_32() / 1000));
+    va_list args;
+    va_start(args, fmt);
+    n += vsnprintf(text + n, sizeof(text) - n - 2, fmt, args);
+    va_end(args);
+    text[n++] = '\n';
+    text[n] = 0;
+    logAppend(text);
+}
+
+// the records the DS sent
+static void logDrain(void)
+{
+    while (sLogTail != sLogHead)
+    {
+        const u32* slot = sLogRing[sLogTail];
+        char text[176];
+        int n = snprintf(text, sizeof(text), "%8u ds:", (unsigned)(time_us_32() / 1000));
+        u32 count = slot[1] > 14 ? 14 : slot[1];
+        for (u32 i = 0; i < count; i++)
+            n += snprintf(text + n, sizeof(text) - n - 2, " %08X", (unsigned)slot[2 + i]);
+        text[n++] = '\n';
+        text[n] = 0;
+        logAppend(text);
+        sLogTail = (sLogTail + 1) & 15;
+    }
+}
+
+extern "C" void __time_critical_func(ntrc_igmLogCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
+{
+    ntrc_beginRead(pio, 512);
+    ntrc_finishGameNoScrambleCmd0(romEmu);
+}
+
+static void __time_critical_func(logPayloadComplete)(ntr_rom_emu_t* romEmu)
+{
+    if (sLogStage[0] == 0x4C4D4749u) // 'IGML'
+    {
+        const u8 next = (sLogHead + 1) & 15;
+        if (next != sLogTail)
+        {
+            memcpy(sLogRing[sLogHead], sLogStage, 64);
+            sLogHead = next;
+        }
+    }
+}
+
+extern "C" void __time_critical_func(ntrc_igmLogCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
+{
+    ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, sLogStage, 512, logPayloadComplete);
+}
+
+static u32 stackPointer(void)
+{
+    u32 sp;
+    __asm volatile("mov %0, sp" : "=r"(sp));
+    return sp;
+}
 
 static volatile u8 sState = IGM_VIEW_NONE;
 static volatile u8 sError = IGM_VE_OK;
@@ -205,6 +290,7 @@ static void draw(void)
 
 static void fail(u8 error)
 {
+    igmLog("fail %u", (unsigned)error);
     closeFile();
     sError = error;
     sState = IGM_VIEW_ERROR;
@@ -213,6 +299,7 @@ static void fail(u8 error)
 static void doOpen(void)
 {
     closeFile();
+    igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
     const char* magic = (const char*)sOpenBuf;
     if (memcmp(magic, "IGMS", 4) != 0)
         return fail(IGM_VE_PARAM);
@@ -222,7 +309,9 @@ static void doOpen(void)
         return fail(IGM_VE_PARAM);
     if (!sIsSdCardMounted)
         return fail(IGM_VE_NOSD);
-    if (f_open(&sFile, path, FA_READ) != FR_OK)
+    FRESULT openResult = f_open(&sFile, path, FA_READ);
+    igmLog("f_open '%s' -> %d", path, (int)openResult);
+    if (openResult != FR_OK)
         return fail(IGM_VE_NOFILE);
     sFileOpen = true;
 
@@ -238,6 +327,7 @@ static void doOpen(void)
     sSrc.getb = getByte;
     sSrc.ctx = nullptr;
     sSrc.len = f_size(&sFile);
+    igmLog("read %u bytes, size %u, utf8 ok", (unsigned)read, (unsigned)sSrc.len);
     sStart = (read >= 3 && sWindow[0] == 0xEF && sWindow[1] == 0xBB && sWindow[2] == 0xBF) ? 3 : 0;
     sTop = sStart;
     const char* base = path;
@@ -246,7 +336,9 @@ static void doOpen(void)
             base = p + 1;
     strncpy(sName, base, sizeof(sName) - 1);
     sName[sizeof(sName) - 1] = 0;
+    igmLog("drawing the first page, sp %08X", (unsigned)stackPointer());
     draw();
+    igmLog("drawn: next %u", (unsigned)sView.next);
     sError = IGM_VE_OK;
     sState = IGM_VIEW_READY;
 }
@@ -260,6 +352,7 @@ static u32 prevLine(u32 off)
 static void doMove(void)
 {
     const u32 move = sMove, arg = sMoveArg;
+    igmLog("move %u arg %u, top %u", (unsigned)move, (unsigned)arg, (unsigned)sTop);
     const u32 len = sSrc.len;
     const u32 step = (len - sStart) / 10 ? (len - sStart) / 10 : 1;
     switch (move)
@@ -310,11 +403,13 @@ static void doMove(void)
             break; // a redraw
     }
     draw();
+    igmLog("moved: top %u next %u", (unsigned)sTop, (unsigned)sView.next);
     sState = IGM_VIEW_READY;
 }
 
 extern "C" void ntrc_igmViewUpdate(void)
 {
+    logDrain();
     if (sClosePending)
     {
         sClosePending = false;

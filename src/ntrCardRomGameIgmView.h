@@ -50,6 +50,8 @@ void ntrc_igmStatusCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmStatusCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmPageCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmPageCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
+void ntrc_igmLogCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
+void ntrc_igmLogCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmCloseCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmCloseCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 
