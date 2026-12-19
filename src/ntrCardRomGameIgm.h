@@ -20,7 +20,7 @@
 
 #define IGM_REGION_COUNT        1
 #define IGM_BLOCK_SIZE          512
-#define IGM_REGION0_BLOCKS      160                 // 80 KiB
+#define IGM_REGION0_BLOCKS      112                 // 56 KiB: the rehearsal stores 48 KiB, the page of the reader takes the rest of the sram
 #define IGM_REGION0_SIZE        (IGM_REGION0_BLOCKS * IGM_BLOCK_SIZE)
 
 enum

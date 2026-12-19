@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define IGM_PAGE_W        256
 #define IGM_PAGE_H        192
 #define IGM_PAGE_TILES    768                        // 32 x 24 tiles of 8 x 8
@@ -61,3 +65,7 @@ typedef struct
 /// rule, the lines. `start` is the first offset of the text (after a byte order mark).
 void igm_draw_view(const igm_font_t* f, const igm_src_t* s, uint32_t start, uint32_t top, const char* name,
                    uint8_t* page, igm_view_t* view);
+
+#ifdef __cplusplus
+}
+#endif
