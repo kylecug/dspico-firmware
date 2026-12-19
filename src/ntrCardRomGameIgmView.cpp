@@ -454,7 +454,7 @@ static void heartbeat(void)
 // watchdog and reports it in the log when it starts again
 #define IGM_FAULT_MAGIC 0x48465254u // 'HFRT'
 
-extern "C" void igmFaultC(u32* frame)
+extern "C" __attribute__((used)) void igmFaultC(u32* frame)
 {
     watchdog_hw->scratch[0] = IGM_FAULT_MAGIC;
     watchdog_hw->scratch[1] = frame[6]; // pc
