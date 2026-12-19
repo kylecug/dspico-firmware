@@ -1,5 +1,7 @@
 .section .flashdata,"a"
-.balign 4
+// The data after this (the rom of the console, read a word at a time) must stay word aligned: the size of the font
+// is not a multiple of four, so the end is padded.
+.balign 16
 
 .global gIgmFont
 gIgmFont:
@@ -8,4 +10,5 @@ gIgmFont:
 gIgmFontEnd:
 .global gIgmFontSize
 .equ gIgmFontSize, gIgmFontEnd - gIgmFont
+.balign 16
 .end
