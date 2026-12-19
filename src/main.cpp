@@ -359,6 +359,8 @@ int __time_critical_func(main)()
     resetNtrCard();
     sIsSdCardMounted = false;
     initSd();
+    ntrc_igmInstallFaultHandler();
+    ntrc_igmBootReport();
 
     tryRebootToBootsel();
 

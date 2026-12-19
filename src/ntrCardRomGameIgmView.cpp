@@ -8,6 +8,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include "pico/time.h"
+#include "hardware/structs/watchdog.h"
+#include "hardware/structs/psm.h"
+#include "hardware/structs/scb.h"
 
 // Commands (the first byte of the command, the rest of the first word is argument A, the second word B):
 //   C3 OPEN    DS -> DSpico, 512 bytes: 'IGMS', flags (u32), the path of the file (UTF-8, zero ended, from byte 8)
@@ -99,6 +102,7 @@ extern "C" void __time_critical_func(ntrc_igmLogCmd0)(ntr_rom_emu_t* romEmu, u32
 
 static void __time_critical_func(logPayloadComplete)(ntr_rom_emu_t* romEmu)
 {
+    sCntLog++;
     if (sLogStage[0] == 0x4C4D4749u) // 'IGML'
     {
         const u8 next = (sLogHead + 1) & 15;
@@ -114,6 +118,9 @@ extern "C" void __time_critical_func(ntrc_igmLogCmd1)(ntr_rom_emu_t* romEmu, u32
 {
     ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, sLogStage, 512, logPayloadComplete);
 }
+
+// ---- how many of each command came, what the last status answer was: the heartbeat tells them
+static volatile u32 sCntOpen, sCntView, sCntStatus, sCntPage, sCntClose, sCntLog, sLastStatus;
 
 static u32 stackPointer(void)
 {
@@ -140,6 +147,7 @@ extern "C" void __time_critical_func(ntrc_igmOpenCmd0)(ntr_rom_emu_t* romEmu, u3
 
 static void __time_critical_func(openPayloadComplete)(ntr_rom_emu_t* romEmu)
 {
+    sCntOpen++;
     if (sState == IGM_VIEW_BUSY)
         return;
     sError = IGM_VE_OK;
@@ -162,6 +170,7 @@ extern "C" void __time_critical_func(ntrc_igmViewCmd0)(ntr_rom_emu_t* romEmu, u3
 extern "C" void __time_critical_func(ntrc_igmViewCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_noPayload(pio);
+    sCntView++;
     if (sState == IGM_VIEW_READY)
     {
         sMove = (romEmu->cmd0 >> 16) & 0xF;
@@ -185,6 +194,9 @@ extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, 
         case 3: value = (sViewPercent << 24) | (sViewKiB & 0xFFFFFF); break;
         default: value = 0; break;
     }
+    sCntStatus++;
+    if ((word & 0xFF) == 0)
+        sLastStatus = value;
     ntrc_beginWrite(pio, 4);
     ntrc_writeWord(pio, value);
     ntrc_finishGameNoScrambleCmd0(romEmu);
@@ -199,6 +211,7 @@ extern "C" void __time_critical_func(ntrc_igmStatusCmd1)(ntr_rom_emu_t* romEmu, 
 extern "C" void __time_critical_func(ntrc_igmPageCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     const u32 block = word & 0xFFFFF;
+    sCntPage++;
     ntrc_beginWrite(pio, 512);
     if (sState == IGM_VIEW_READY && block < PAGE_BLOCKS)
     {
@@ -227,6 +240,7 @@ extern "C" void __time_critical_func(ntrc_igmCloseCmd0)(ntr_rom_emu_t* romEmu, u
 extern "C" void __time_critical_func(ntrc_igmCloseCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_noPayload(pio);
+    sCntClose++;
     sClosePending = true;
     ntrc_finishGameNoScrambleCmd1(romEmu);
 }
@@ -419,9 +433,70 @@ static void doMove(void)
     sState = IGM_VIEW_READY;
 }
 
+// A line every half second while there is a session or something came: the firmware is alive, and what it got.
+static u32 sHeartbeatMs, sHeartbeatSignature;
+
+static void heartbeat(void)
+{
+    const u32 signature = sCntOpen + sCntView + sCntStatus + sCntPage + sCntClose + sCntLog + sState * 1000003u;
+    const u32 now = time_us_32() / 1000;
+    if ((sState != IGM_VIEW_NONE || signature != sHeartbeatSignature) && now - sHeartbeatMs >= 500)
+    {
+        igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X",
+            (unsigned)sState, (unsigned)sError, (unsigned)sSeq, (unsigned)sCntOpen, (unsigned)sCntView,
+            (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus);
+        sHeartbeatMs = now;
+        sHeartbeatSignature = signature;
+    }
+}
+
+// ---- a fault of the cpu: where it was is kept in the scratch registers of the watchdog, the chip is reset by the
+// watchdog and reports it in the log when it starts again
+#define IGM_FAULT_MAGIC 0x48465254u // 'HFRT'
+
+extern "C" void igmFaultC(u32* frame)
+{
+    watchdog_hw->scratch[0] = IGM_FAULT_MAGIC;
+    watchdog_hw->scratch[1] = frame[6]; // pc
+    watchdog_hw->scratch[2] = frame[5]; // lr
+    watchdog_hw->scratch[3] = frame[0]; // r0
+    psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
+    watchdog_hw->ctrl = WATCHDOG_CTRL_TRIGGER_BITS;
+    for (;;)
+    {
+    }
+}
+
+__attribute__((naked)) static void igmFault(void)
+{
+    __asm volatile("mrs r0, msp\n ldr r1, =igmFaultC\n bx r1\n .ltorg\n");
+}
+
+extern "C" void ntrc_igmInstallFaultHandler(void)
+{
+    volatile u32* vectors = (volatile u32*)scb_hw->vtor;
+    vectors[3] = (u32)igmFault; // hard fault
+}
+
+// After the start: when the last stop was a fault, the log says where
+extern "C" void ntrc_igmBootReport(void)
+{
+    if (watchdog_hw->scratch[0] == IGM_FAULT_MAGIC)
+    {
+        igmLog("RESET AFTER A FAULT: pc %08X lr %08X r0 %08X", (unsigned)watchdog_hw->scratch[1],
+            (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
+        watchdog_hw->scratch[0] = 0;
+    }
+    else
+    {
+        igmLog("start");
+    }
+}
+
 extern "C" void ntrc_igmViewUpdate(void)
 {
     logDrain();
+    heartbeat();
     if (sClosePending)
     {
         sClosePending = false;

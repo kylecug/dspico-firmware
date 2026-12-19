@@ -55,6 +55,10 @@ void ntrc_igmLogCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmCloseCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmCloseCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 
+/// @brief A hard fault resets the chip by the watchdog and reports where it was (call early); the report after the start.
+void ntrc_igmInstallFaultHandler(void);
+void ntrc_igmBootReport(void);
+
 /// @brief Main loop work: opening, moving and drawing.
 void ntrc_igmViewUpdate(void);
 
