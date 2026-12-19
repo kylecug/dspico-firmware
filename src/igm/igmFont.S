@@ -3,7 +3,7 @@
 
 .global gIgmFont
 gIgmFont:
-    .incbin "igm.fnt"
+    .incbin "igm/igm.fnt"
 
 gIgmFontEnd:
 .global gIgmFontSize
