@@ -13,6 +13,7 @@
 #include "sd/fatfs/ff.h"
 #include "ntrCardRom.h"
 #include "ntrCardRomGameIgm.h"
+#include "ntrCardRomGameIgmView.h"
 #include "ntrCardSpiUart.h"
 #include "r4.h"
 #include "sd/SdCard.h"
@@ -24,7 +25,7 @@
 static u32 sProgramOffset;
 FATFS sFatFs;
 SdCard gSdCard;
-static bool sIsSdCardMounted;
+bool sIsSdCardMounted;
 
 #ifdef DETECT_CONSOLE_TYPE
 static void setRomToDsiRom(void)
@@ -38,6 +39,7 @@ static void resetNtrCard(void)
 {
     ntrc_resetUsb();
     ntrc_igmReset();
+    ntrc_igmViewReset();
     pwr_disableAfterBootPowerSaving();
     ntrc_setNormalMode();
     gNtrRomEmu.securePhase1 = false;
@@ -367,6 +369,7 @@ int __time_critical_func(main)()
         gSdCard.Update();
         gSdCard.Update();
         ntrc_igmUpdate();
+        ntrc_igmViewUpdate();
     #ifdef ENABLE_R4_MODE
         ntrc_gameR4Update();
     #endif

@@ -37,6 +37,11 @@ add_executable(DSpico
   src/ntrCardRomGameSd.cpp
   src/ntrCardRomGameIgm.cpp
   src/ntrCardRomGameIgm.h
+  src/ntrCardRomGameIgmView.cpp
+  src/ntrCardRomGameIgmView.h
+  src/igm/igmText.c
+  src/igm/igmText.h
+  src/igm/igmFont.S
   src/ntrCardRomGameR4.cpp
   src/ntrCardRomGameUsb.cpp
   src/ntrCardRomGameUsb.h
