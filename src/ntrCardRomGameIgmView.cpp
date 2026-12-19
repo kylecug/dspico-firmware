@@ -22,7 +22,8 @@
 
 extern bool sIsSdCardMounted;
 extern "C" const u8 gIgmFont[];
-extern "C" const u32 gIgmFontSize;
+// (an assembler constant, not a variable: its address is the size, as gDefaultRomSize of romData.h)
+extern "C" const u8 gIgmFontSize[];
 
 #define PAGE_BLOCKS     (IGM_PAGE_BYTES / 512)
 #define WINDOW_SIZE     1024
@@ -305,8 +306,9 @@ static void doOpen(void)
         return fail(IGM_VE_PARAM);
     char* path = (char*)sOpenBuf + 8;
     path[512 - 9] = 0;
-    if (!sFontOk && !(sFontOk = igm_font_open(&sFont, gIgmFont, gIgmFontSize)))
+    if (!sFontOk && !(sFontOk = igm_font_open(&sFont, gIgmFont, (u32)gIgmFontSize)))
         return fail(IGM_VE_PARAM);
+    igmLog("font ok: %u glyphs", (unsigned)sFont.count);
     if (!sIsSdCardMounted)
         return fail(IGM_VE_NOSD);
     FRESULT openResult = f_open(&sFile, path, FA_READ);
