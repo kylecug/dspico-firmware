@@ -1,0 +1,5 @@
+﻿第一章 序幕
+这是一段用来测试排版的中文文字。游戏内攻略应当和 SuperFW 的游戏内菜单一样，按行滚动，而不是分页。Hello world, this is a long latin paragraph that has to be wrapped at the spaces and not in the middle of the words, even when it is quite long indeed.
+
+第二章
+坐标 (12, 34) 处的宝箱：打开后获得“银钥匙”。	制表符后面的文字。

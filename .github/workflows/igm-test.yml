@@ -1,0 +1,19 @@
+name: IGM reader test
+
+on:
+  push:
+    branches: [ingame-menu]
+    paths: ['src/igm/**', 'test/igm/**', 'tools/make_font.py', '.github/workflows/igm-test.yml']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test
+        run: gcc -O1 -Wall -Wextra -o /tmp/test_flow test/igm/test_flow.c src/igm/igmText.c
+      - name: The screen with the first line at the top
+        run: /tmp/test_flow src/igm/igm.fnt test/igm/sample.txt 3 dump
+      - name: The moves
+        run: /tmp/test_flow src/igm/igm.fnt test/igm/sample.txt 3
