@@ -311,8 +311,18 @@ static void doOpen(void)
     igmLog("font ok: %u glyphs", (unsigned)sFont.count);
     if (!sIsSdCardMounted)
         return fail(IGM_VE_NOSD);
-    FRESULT openResult = f_open(&sFile, path, FA_READ);
-    igmLog("f_open '%s' -> %d", path, (int)openResult);
+    // a drive prefix ("fat:/x" of libfat, "sd:/x") is not what FatFs knows: the path from the first slash on
+    const char* shortPath = path;
+    for (const char* q = path; *q != 0 && *q != '/'; q++)
+    {
+        if (*q == ':')
+        {
+            shortPath = q + 1;
+            break;
+        }
+    }
+    FRESULT openResult = f_open(&sFile, shortPath, FA_READ);
+    igmLog("f_open '%s' -> %d", shortPath, (int)openResult);
     if (openResult != FR_OK)
         return fail(IGM_VE_NOFILE);
     sFileOpen = true;
