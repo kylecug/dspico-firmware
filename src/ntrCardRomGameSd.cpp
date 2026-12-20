@@ -23,6 +23,11 @@ extern "C" void __time_critical_func(ntrc_sdStartDeferred)(void)
     restore_interrupts(irqState);
 }
 
+extern "C" u32 ntrc_sdDeferredPending(void)
+{
+    return sDeferredValid ? 1 : 0;
+}
+
 static void __time_critical_func(beginReadOrDefer)(u8* dst, u32 sector)
 {
     const u32 irqState = save_and_disable_interrupts();

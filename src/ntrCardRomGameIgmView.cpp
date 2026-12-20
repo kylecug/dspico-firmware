@@ -28,6 +28,8 @@
 
 extern bool sIsSdCardMounted;
 extern "C" void ntrc_sdStartDeferred(void);
+extern "C" u32 ntrc_sdDeferredPending(void);
+extern FATFS sFatFs;
 extern volatile u32 gSdDeferCount;
 extern volatile u32 gSdUnalignedCount;
 extern "C" const u8 gIgmFont[];
@@ -70,6 +72,7 @@ static FIL sLogFile;
 // gIgmProgress goes up whenever the main loop moves on (a step, a log write, a turn of a wait for the card): the tick
 // of ntrc_igmHangTick looks at it.
 volatile u32 gIgmProgress;
+volatile u32 gMainLoops; // the turns of the main loop (it wakes for what the DS does): the idle line of the log looks at it
 static volatile bool sBusy; // in the work of ntrc_igmViewUpdate
 
 // The flight recorder: the last 32 things that happened (a step of the work, a read of the card with its sector, a
@@ -174,10 +177,20 @@ static void watchdogDisarm(void)
     watchdog_hw->ctrl &= ~WATCHDOG_CTRL_ENABLE_BITS;
 }
 
+// The DS writes to the same card (its own FAT driver) while this side keeps a sector of the FAT or of a directory in its
+// window: written back later, that sector would undo what the DS did. So the window is dropped before every use
+// (it is clean then: every file here is closed after its write, which writes the window).
+static void fsForgetCache(void)
+{
+    if (sFatFs.wflag == 0)
+        sFatFs.winsect = (LBA_t)(~(LBA_t)0);
+}
+
 static void logAppend(const char* line)
 {
     if (!sIsSdCardMounted)
         return;
+    fsForgetCache();
     LOGSTEP(1);
     if (f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_OPEN_APPEND) != FR_OK)
     {
@@ -349,6 +362,30 @@ extern "C" void __time_critical_func(ntrc_igmViewCmd1)(ntr_rom_emu_t* romEmu, u3
 extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     LASTCMD(0x18);
+    if ((word & 0xFF) >= 0xF0)
+    {
+        // a mark of the arm7 of the loader: it needs no block of memory, only a command. The log gets a line, nothing else
+        // changes (at most 64 of them: a game that stands in a loop would fill the log)
+        static u32 marks;
+        if (marks < 64)
+        {
+            marks++;
+            const u8 next = (sLogHead + 1) & 15;
+            if (next != sLogTail)
+            {
+                u32* slot = sLogRing[sLogHead];
+                slot[0] = 0x4C4D4749u; // 'IGML'
+                slot[1] = 2;
+                slot[2] = 0x4B52414Du; // 'MARK'
+                slot[3] = (word >> 8) & 0xFFFF;
+                sLogHead = next;
+            }
+        }
+        ntrc_beginWrite(pio, 4);
+        ntrc_writeWord(pio, 0);
+        ntrc_finishGameNoScrambleCmd0(romEmu);
+        return;
+    }
     u32 value;
     switch (word & 0xFF)
     {
@@ -504,6 +541,7 @@ static u32 pathHash(const char* p)
 
 static void posLoad(void)
 {
+    fsForgetCache();
     sPosCount = 0;
     if (!sIsSdCardMounted || f_open(&sPosFile, "0:/igm.pos", FA_READ) != FR_OK)
         return;
@@ -552,6 +590,7 @@ static void posSave(u32 key, u32 len, u32 top)
 static void doOpen(void)
 {
     STEP(0x10);
+    fsForgetCache();
     closeFile();
     igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
     STEP(0x11);
@@ -829,13 +868,16 @@ static void selfTestRun(const char* path)
         (unsigned)(sStMaxUs / 1000), (unsigned)gSdUnalignedCount, (unsigned)stackUsed(), (unsigned)sStFails);
 }
 
+// Called before the first open of the reader after the start: the game is paused then, the DS does not read the card.
+// The request of the DS (in sOpenBuf) is kept over the test and worked on afterwards.
 static void selfTestPoll(void)
 {
-    if (sSelfTestChecked || sState != IGM_VIEW_NONE || !sIsSdCardMounted || time_us_32() < 5000000u)
+    if (sSelfTestChecked || !sIsSdCardMounted)
         return;
     sSelfTestChecked = true;
     static char text[300];
     UINT n = 0;
+    fsForgetCache();
     if (f_open(&sPosFile, "0:/igm.selftest", FA_READ) != FR_OK)
         return;
     f_read(&sPosFile, text, sizeof(text) - 1, &n);
@@ -850,9 +892,14 @@ static void selfTestPoll(void)
     for (char* q = path; *q; q++)
         if (*q == '\r' || *q == '\n')
             *q = 0;
+    static u32 savedOpen[512 / 4];
+    memcpy(savedOpen, sOpenBuf, sizeof(savedOpen));
     stMarker("STARTED", path);
     selfTestRun(path);
     stMarker("DONE", path);
+    memcpy(sOpenBuf, savedOpen, sizeof(savedOpen));
+    sError = IGM_VE_OK;
+    sState = IGM_VIEW_BUSY; // the open of the DS is still waiting
 }
 
 // A line every half second while there is a session or something came: the firmware is alive, and what it got.
@@ -869,6 +916,17 @@ static void heartbeat(void)
             (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus, (unsigned)gSdDeferCount, (unsigned)gSdUnalignedCount, (unsigned)stackUsed());
         sHeartbeatMs = now;
         sHeartbeatSignature = signature;
+    }
+    // no session, but the DS does something (the main loop turns): a line every ten seconds, so a freeze of the game
+    // can be told from a freeze of this side
+    static u32 idleMs, idleLoops;
+    if (sState == IGM_VIEW_NONE && gMainLoops != idleLoops && now - idleMs >= 10000)
+    {
+        idleMs = now;
+        idleLoops = gMainLoops;
+        igmLog("idle: card %04X, deferred %u, turns %u, last cmd %08X, defer %u, unaligned %u", (unsigned)gSdCard.DebugInfo(),
+            (unsigned)ntrc_sdDeferredPending(), (unsigned)gMainLoops, (unsigned)watchdog_hw->scratch[3],
+            (unsigned)gSdDeferCount, (unsigned)gSdUnalignedCount);
     }
 }
 
@@ -1030,6 +1088,7 @@ static void viewUpdateWork(void)
     else if (sOpenPending)
     {
         sOpenPending = false;
+        selfTestPoll();
         doOpen();
     }
     else if (sMovePending)
@@ -1039,10 +1098,6 @@ static void viewUpdateWork(void)
             doMove();
         else
             sState = IGM_VIEW_NONE;
-    }
-    else if (!sSelfTestChecked)
-    {
-        selfTestPoll();
     }
     STEP(0);
     watchdogDisarm();

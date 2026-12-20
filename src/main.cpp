@@ -267,12 +267,14 @@ static inline void earlyGpioInit(void)
 }
 
 extern volatile u32 gIgmProgress;
+extern volatile u32 gMainLoops;
 
 static void mainLoop(void)
 {
     while (1)
     {
         gIgmProgress++;
+        gMainLoops++;
         ntrc_sdStartDeferred(); // a read of the game that came while the card was busy
         gSdCard.Update();
         gSdCard.Update();

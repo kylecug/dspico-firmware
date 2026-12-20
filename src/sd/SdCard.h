@@ -14,6 +14,9 @@ public:
     /// @return \c true if the SD card is ready, or \c false otherwise.
     bool IsReady() const { return _state == State::Idle; }
 
+    /// @brief For the log: the state of the state machine (bits 8..15) and of the sequential read or write (bits 0..7).
+    u32 DebugInfo() const { return ((u32)_state << 8) | (u32)_sequentialState; }
+
     /// @brief Returns if the SD card is currently writing.
     /// @return \c true if the SD card is writing, or \c false otherwise.
     bool IsWriting() const { return _state == State::WriteBegin || _state == State::WriteBusy; }
