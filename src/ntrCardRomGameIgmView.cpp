@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "pico/time.h"
 #include "hardware/structs/watchdog.h"
+#include "hardware/watchdog.h"
 #include "hardware/structs/psm.h"
 #include "hardware/structs/scb.h"
 
@@ -61,8 +62,23 @@ static FIL sLogFile;
 #define STEP(n) (watchdog_hw->scratch[1] = (n))
 #define LOGSTEP(n) (watchdog_hw->scratch[2] = (n))
 
+// The stack of the main loop is short: it ends at __StackTop (0x20042000) and below it lie the functions of scratch y
+// (up to __scratch_y_end__), which a deeper stack overwrites (the cause of the hangs of the reader). The deepest sp
+// seen is kept and told in the log.
+extern "C" char __scratch_y_end__;
+static u32 sMinSp = 0xFFFFFFFFu;
+
+static inline void stackSample(void)
+{
+    u32 sp;
+    __asm volatile("mov %0, sp" : "=r"(sp));
+    if (sp < sMinSp)
+        sMinSp = sp;
+}
+
 static void watchdogArm(void)
 {
+    watchdog_start_tick(12); // 12 MHz crystal: the counter of the watchdog runs only when its tick runs
     psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
     watchdog_hw->load = 2000 * 1000 * 2; // two seconds (the counter counts down by two a tick on the rp2040)
     watchdog_hw->ctrl |= WATCHDOG_CTRL_ENABLE_BITS;
@@ -93,7 +109,7 @@ static void logAppend(const char* line)
 
 static void igmLog(const char* fmt, ...)
 {
-    char text[176];
+    static char text[176]; // static: the stack of the main loop is small (see stackReport)
     int n = snprintf(text, sizeof(text), "%8u fw: ", (unsigned)(time_us_32() / 1000));
     va_list args;
     va_start(args, fmt);
@@ -110,7 +126,7 @@ static void logDrain(void)
     while (sLogTail != sLogHead)
     {
         const u32* slot = sLogRing[sLogTail];
-        char text[176];
+        static char text[176];
         int n = snprintf(text, sizeof(text), "%8u ds:", (unsigned)(time_us_32() / 1000));
         u32 count = slot[1] > 14 ? 14 : slot[1];
         for (u32 i = 0; i < count; i++)
@@ -276,6 +292,7 @@ static int getByte(void* ctx, u32 off)
 {
     if (off - sWindowOffset >= sWindowLength)
     {
+        stackSample();
         const u32 back = off < sWindowOffset ? WINDOW_SIZE - 128 : 128;
         const u32 base = off > back ? off - back : 0;
         UINT read = 0;
@@ -322,7 +339,13 @@ static void closeFile(void)
 
 static void draw(void)
 {
+    stackSample();
+    sMinSp = 0xFFFFFFFFu;
     igm_draw_view(&sFont, &sSrc, sStart, sTop, sName, sPage, &sView);
+    stackSample();
+    // the room left between the deepest sp seen and the end of scratch y (negative: overwritten)
+    igmLog("stack: lowest sp %08X, scratch y ends at %08X, room %d", (unsigned)sMinSp, (unsigned)(u32)&__scratch_y_end__,
+        (int)sMinSp - (int)(u32)&__scratch_y_end__);
     const u32 span = sSrc.len > sStart ? sSrc.len - sStart : 1;
     sViewPercent = igm_percent(sTop - sStart, span);
     sViewKiB = sSrc.len >> 10;
@@ -485,7 +508,7 @@ static void heartbeat(void)
 {
     const u32 signature = sCntOpen + sCntView + sCntStatus + sCntPage + sCntClose + sCntLog + sState * 1000003u;
     const u32 now = time_us_32() / 1000;
-    if ((sState != IGM_VIEW_NONE || signature != sHeartbeatSignature) && now - sHeartbeatMs >= 500)
+    if ((sState != IGM_VIEW_NONE || signature != sHeartbeatSignature) && now - sHeartbeatMs >= 2000)
     {
         igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X",
             (unsigned)sState, (unsigned)sError, (unsigned)sSeq, (unsigned)sCntOpen, (unsigned)sCntView,
@@ -526,6 +549,15 @@ extern "C" void ntrc_igmInstallFaultHandler(void)
 // After the start: when the last stop was a fault, the log says where
 extern "C" void ntrc_igmBootReport(void)
 {
+    // every line is an open of the file for appending (the end is found through the chain of clusters): a long log
+    // is slow, so it starts again when it passed 64 KiB
+    if (sIsSdCardMounted && f_open(&sLogFile, "0:/igm.log", FA_READ) == FR_OK)
+    {
+        const bool tooLong = f_size(&sLogFile) > 64 * 1024;
+        f_close(&sLogFile);
+        if (tooLong && f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+            f_close(&sLogFile);
+    }
     if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
     {
         igmLog("RESET BY THE WATCHDOG: step %02X, log step %u", (unsigned)watchdog_hw->scratch[1],

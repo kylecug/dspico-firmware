@@ -98,7 +98,7 @@ static int is_word(char c)
 
 uint32_t igm_txt_line(const igm_font_t* f, const igm_src_t* s, uint32_t off, uint32_t maxw, char* out)
 {
-    uint8_t map[IGM_LINE_MAX];   // source offset (from off) of each output byte
+    static uint8_t map[IGM_LINE_MAX];   // source offset (from off) of each output byte (static: the stack is small)
     uint32_t n = 0, p = off;
 
     while (p < s->len && n + 4 < IGM_LINE_MAX && p - off < 250)
@@ -163,7 +163,7 @@ uint32_t igm_para_start(const igm_src_t* s, uint32_t off, uint32_t limit)
 uint32_t igm_prev_line(const igm_font_t* f, const igm_src_t* s, uint32_t off, uint32_t maxw)
 {
     if (!off) return 0;
-    char tmp[IGM_LINE_MAX];
+    static char tmp[IGM_LINE_MAX]; // static: the stack of the firmware is small
     uint32_t p = igm_para_start(s, off - 1, 4096), prev = p;
     while (p < off)
     {
@@ -226,7 +226,7 @@ void igm_draw_view(const igm_font_t* f, const igm_src_t* s, uint32_t start, uint
                    uint8_t* page, igm_view_t* view)
 {
     memset(page, 0, IGM_PAGE_BYTES);
-    char line[IGM_LINE_MAX];
+    static char line[IGM_LINE_MAX]; // static: the stack of the firmware is small
     uint32_t p = top;
     for (uint32_t i = 0; i < IGM_ROWS; i++)
     {
