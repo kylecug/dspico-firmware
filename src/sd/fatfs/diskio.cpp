@@ -15,6 +15,7 @@
 #include "hardware/structs/watchdog.h"
 
 // Where a wait for the card is (kept over a watchdog reset, the log tells it after the start): bits 8..15 of scratch 2.
+extern volatile u32 gIgmProgress;
 #define IO_SPIN(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFF00u) | ((u32)(n) << 8))
 
 /* Definitions of physical drive number for each drive */
@@ -79,7 +80,11 @@ extern "C" DRESULT __time_critical_func(disk_read) (
             // worked off first: without Update() here the wait never ends, the begun read is not served by anyone
             IO_SPIN(0x51);
             while (!gSdCard.TryReadSectorsSync(buff, sector, count))
+            {
                 gSdCard.Update();
+                gIgmProgress++;
+            }
+            gIgmProgress++;
             IO_SPIN(0);
             return RES_OK;
         }
@@ -112,7 +117,11 @@ extern "C" DRESULT disk_write (
         {
             IO_SPIN(0x52);
             while (!gSdCard.TryWriteSectorsSync(buff, sector, count))
+            {
                 gSdCard.Update();
+                gIgmProgress++;
+            }
+            gIgmProgress++;
             IO_SPIN(0);
             return RES_OK;
         }

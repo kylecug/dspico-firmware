@@ -66,7 +66,11 @@ static FIL sLogFile;
 //   scratch 2 bits 8..15: the wait for the card in disk_read / disk_write (diskio.cpp)
 //   scratch 3: the last command the pio irq took (LASTCMD), or the busy-card fault marker of ntrCardRomGameSd.cpp
 // (scratch 4 to 7 are left alone: the boot rom reads them after a watchdog reset.)
-#define STEP(n) (watchdog_hw->scratch[1] = (n))
+// gIgmProgress goes up whenever the main loop moves on (a step, a log write, a turn of a wait for the card): the tick
+// of ntrc_igmHangTick looks at it.
+volatile u32 gIgmProgress;
+static volatile bool sBusy; // in the work of ntrc_igmViewUpdate
+#define STEP(n) (watchdog_hw->scratch[1] = (n), gIgmProgress++)
 #define LOGSTEP(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFFu) | (u32)(n))
 #define LASTCMD(n) (watchdog_hw->scratch[3] = 0xC0000000u | (u32)(n))
 
@@ -103,10 +107,13 @@ static void runOnBigStack(void (*fn)(void))
         : "r2", "r3", "r4", "r12", "lr", "memory", "cc");
 }
 
+static void startHangTick(void);
+
 // The main loop, called once from main(): paints the stack, moves sp to it and never returns.
 extern "C" void ntrc_igmRunLoopOnBigStack(void (*loop)(void))
 {
     memset(sBigStack, 0xA5, sizeof(sBigStack));
+    startHangTick();
     const u32 top = ((u32)sBigStack + BIG_STACK_SIZE) & ~7u;
     __asm volatile("mov sp, %0\n bx %1\n" : : "r"(top), "r"(loop));
     __builtin_unreachable();
@@ -156,6 +163,7 @@ static void logAppend(const char* line)
         return;
     }
     LOGSTEP(2);
+    gIgmProgress++;
     UINT written;
     f_write(&sLogFile, line, (UINT)strlen(line), &written);
     LOGSTEP(3);
@@ -420,7 +428,8 @@ static void closeFile(void)
 static void draw(void)
 {
     igm_draw_view(&sFont, &sSrc, sStart, sTop, sName, sPage, &sView);
-    igmLog("stack: used %u of %u", (unsigned)stackUsed(), (unsigned)BIG_STACK_SIZE);
+    igmLog("stack: used %u of %u, first words %08X %08X", (unsigned)stackUsed(), (unsigned)BIG_STACK_SIZE,
+        (unsigned)*(volatile u32*)&sBigStack[0], (unsigned)*(volatile u32*)&sBigStack[32]);
     const u32 span = sSrc.len > sStart ? sSrc.len - sStart : 1;
     sViewPercent = igm_percent(sTop - sStart, span);
     sViewKiB = sSrc.len >> 10;
@@ -432,6 +441,73 @@ static void fail(u8 error)
     closeFile();
     sError = error;
     sState = IGM_VIEW_ERROR;
+}
+
+// ---- the reading place of each text, kept in 0:/igm.pos: records of {hash of the path, size of the file, offset of
+// the top line}. The size tells that the text changed (then the place is not used).
+#define POS_MAX 100
+typedef struct
+{
+    u32 key, len, top;
+} pos_rec_t;
+static pos_rec_t sPosTable[POS_MAX];
+static u32 sPosCount;
+static FIL sPosFile;
+static u32 sPosKey, sPosOpenTop;
+
+static u32 pathHash(const char* p)
+{
+    u32 h = 2166136261u;
+    while (*p)
+        h = (h ^ (u8)*p++) * 16777619u;
+    return h ? h : 1;
+}
+
+static void posLoad(void)
+{
+    sPosCount = 0;
+    if (!sIsSdCardMounted || f_open(&sPosFile, "0:/igm.pos", FA_READ) != FR_OK)
+        return;
+    UINT n = 0;
+    if (f_read(&sPosFile, sPosTable, sizeof(sPosTable), &n) == FR_OK)
+        sPosCount = n / sizeof(pos_rec_t);
+    f_close(&sPosFile);
+}
+
+static bool posFind(u32 key, u32 len, u32* top)
+{
+    for (u32 i = 0; i < sPosCount; i++)
+    {
+        if (sPosTable[i].key == key && sPosTable[i].len == len)
+        {
+            *top = sPosTable[i].top;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void posSave(u32 key, u32 len, u32 top)
+{
+    posLoad();
+    u32 n = 0;
+    for (u32 i = 0; i < sPosCount; i++) // the old record of this text goes
+        if (sPosTable[i].key != key)
+            sPosTable[n++] = sPosTable[i];
+    if (n >= POS_MAX) // the oldest goes
+    {
+        memmove(&sPosTable[0], &sPosTable[1], (POS_MAX - 1) * sizeof(pos_rec_t));
+        n = POS_MAX - 1;
+    }
+    sPosTable[n].key = key;
+    sPosTable[n].len = len;
+    sPosTable[n].top = top;
+    n++;
+    if (f_open(&sPosFile, "0:/igm.pos", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return;
+    UINT written;
+    f_write(&sPosFile, sPosTable, n * sizeof(pos_rec_t), &written);
+    f_close(&sPosFile);
 }
 
 static void doOpen(void)
@@ -487,6 +563,15 @@ static void doOpen(void)
     STEP(0x17);
     sStart = (read >= 3 && sWindow[0] == 0xEF && sWindow[1] == 0xBB && sWindow[2] == 0xBF) ? 3 : 0;
     sTop = sStart;
+    sPosKey = pathHash(shortPath);
+    posLoad();
+    u32 savedTop = 0;
+    if (posFind(sPosKey, sSrc.len, &savedTop) && savedTop > sStart && savedTop < sSrc.len)
+    {
+        sTop = savedTop;
+        igmLog("place restored: %u", (unsigned)savedTop);
+    }
+    sPosOpenTop = sTop;
     const char* base = path;
     for (const char* p = path; *p; p++)
         if (*p == '/')
@@ -616,6 +701,61 @@ extern "C" void ntrc_igmInstallFaultHandler(void)
     vectors[3] = (u32)igmFault; // hard fault
 }
 
+// ---- a hang is found by the processor itself: every 50 ms the system tick looks whether the work of the main loop
+// moved on. It runs when the main loop is stuck (not when the interrupts are masked: the watchdog is for that), takes
+// the pc and lr of what was interrupted from the stack and resets the chip, the log tells them after the start.
+#define IGM_HANG_MAGIC 0x474E4148u // 'HANG'
+#define SYST_CSR (*(volatile u32*)0xE000E010)
+#define SYST_RVR (*(volatile u32*)0xE000E014)
+#define SYST_CVR (*(volatile u32*)0xE000E018)
+
+extern "C" __attribute__((used)) void igmTickC(u32* frame)
+{
+    static u32 lastProgress, still;
+    (void)SYST_CSR; // reading clears the flag of the count
+    if (!(sBusy || sState == IGM_VIEW_BUSY))
+    {
+        still = 0;
+        return;
+    }
+    if (gIgmProgress != lastProgress)
+    {
+        lastProgress = gIgmProgress;
+        still = 0;
+        return;
+    }
+    if (++still < 40) // two seconds without a step
+        return;
+    watchdog_hw->scratch[0] = IGM_HANG_MAGIC;
+    watchdog_hw->scratch[1] = frame[6]; // pc of what was interrupted
+    watchdog_hw->scratch[2] = frame[5]; // its lr
+    psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
+    watchdog_hw->ctrl = WATCHDOG_CTRL_TRIGGER_BITS;
+    for (;;)
+    {
+    }
+}
+
+__attribute__((naked)) static void igmTick(void)
+{
+    __asm volatile("mrs r0, msp\n ldr r1, =igmTickC\n bx r1\n .ltorg\n");
+}
+
+static void startHangTick(void)
+{
+    // the clocks of the watchdog and of the timer are off in the power saving: the reset and the time stamps need them
+    hw_set_bits(&clocks_hw->wake_en1, CLOCKS_WAKE_EN1_CLK_SYS_WATCHDOG_BITS | CLOCKS_WAKE_EN1_CLK_SYS_TIMER_BITS);
+    hw_set_bits(&clocks_hw->sleep_en1, CLOCKS_SLEEP_EN1_CLK_SYS_WATCHDOG_BITS);
+    watchdog_start_tick(12);
+    volatile u32* vectors = (volatile u32*)scb_hw->vtor;
+    vectors[15] = (u32)igmTick; // system tick
+    if (vectors[15] != (u32)igmTick)
+        return; // the table is not in ram: no tick, rather than a tick nobody answers
+    SYST_RVR = 10 * 1000 * 1000 - 1; // 50 ms at 200 MHz
+    SYST_CVR = 0;
+    SYST_CSR = 7; // enable, interrupt, the clock of the processor
+}
+
 // After the start: when the last stop was a fault, the log says where
 static void bootReportWork(void)
 {
@@ -628,7 +768,13 @@ static void bootReportWork(void)
         if (tooLong && f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
             f_close(&sLogFile);
     }
-    if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
+    if (watchdog_hw->scratch[0] == IGM_HANG_MAGIC)
+    {
+        igmLog("RESET AFTER A HANG: pc %08X lr %08X (see the map), last cmd %08X", (unsigned)watchdog_hw->scratch[1],
+            (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
+        watchdog_hw->scratch[0] = 0;
+    }
+    else if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
     {
         igmLog("RESET BY THE WATCHDOG: step %02X, log step %u, card wait %02X, last cmd %08X",
             (unsigned)watchdog_hw->scratch[1], (unsigned)(watchdog_hw->scratch[2] & 0xFF),
@@ -650,6 +796,7 @@ static void viewUpdateWork(void)
 {
     // the whole of it is under the watchdog: a hang anywhere in the card, the log or the layout ends in a reset and a
     // report with the place
+    sBusy = true;
     watchdogArm();
     STEP(0x40);
     logDrain();
@@ -661,6 +808,12 @@ static void viewUpdateWork(void)
         if (wasOpen)
             igmLog("close requested");
         STEP(0x41);
+        if (sFileOpen && sState != IGM_VIEW_ERROR && sTop != sPosOpenTop)
+        {
+            posSave(sPosKey, sSrc.len, sTop);
+            igmLog("place saved: %u", (unsigned)sTop);
+        }
+        STEP(0x43);
         closeFile();
         STEP(0x42);
         sState = IGM_VIEW_NONE;
@@ -682,6 +835,7 @@ static void viewUpdateWork(void)
     }
     STEP(0);
     watchdogDisarm();
+    sBusy = false;
 }
 
 extern "C" void ntrc_igmViewReset(void)
