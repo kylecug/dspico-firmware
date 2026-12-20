@@ -68,6 +68,24 @@ static FIL sLogFile;
 extern "C" char __scratch_y_end__;
 static u32 sMinSp = 0xFFFFFFFFu;
 
+// All the work on the sd card (FatFs, the log) runs on a stack of its own in main memory: the call chain of a write to
+// the card is deeper than the 464 bytes of the main stack, and what lies below that stack is code that is in use.
+static u8 sBigStack[4096] __attribute__((aligned(8)));
+
+static void runOnBigStack(void (*fn)(void))
+{
+    register u32 top __asm("r0") = ((u32)sBigStack + sizeof(sBigStack)) & ~7u;
+    register void (*func)(void) __asm("r1") = fn;
+    __asm volatile(
+        "mov r4, sp\n"
+        "mov sp, r0\n"
+        "blx r1\n"
+        "mov sp, r4\n"
+        : "+r"(top), "+r"(func)
+        :
+        : "r2", "r3", "r4", "r12", "lr", "memory", "cc");
+}
+
 static inline void stackSample(void)
 {
     u32 sp;
@@ -343,9 +361,9 @@ static void draw(void)
     sMinSp = 0xFFFFFFFFu;
     igm_draw_view(&sFont, &sSrc, sStart, sTop, sName, sPage, &sView);
     stackSample();
-    // the room left between the deepest sp seen and the end of scratch y (negative: overwritten)
-    igmLog("stack: lowest sp %08X, scratch y ends at %08X, room %d", (unsigned)sMinSp, (unsigned)(u32)&__scratch_y_end__,
-        (int)sMinSp - (int)(u32)&__scratch_y_end__);
+    // the room left between the deepest sp seen and the end of the big stack
+    igmLog("stack: lowest sp %08X, big stack from %08X, room %d", (unsigned)sMinSp, (unsigned)(u32)sBigStack,
+        (int)sMinSp - (int)(u32)sBigStack);
     const u32 span = sSrc.len > sStart ? sSrc.len - sStart : 1;
     sViewPercent = igm_percent(sTop - sStart, span);
     sViewKiB = sSrc.len >> 10;
@@ -547,7 +565,7 @@ extern "C" void ntrc_igmInstallFaultHandler(void)
 }
 
 // After the start: when the last stop was a fault, the log says where
-extern "C" void ntrc_igmBootReport(void)
+static void bootReportWork(void)
 {
     // every line is an open of the file for appending (the end is found through the chain of clusters): a long log
     // is slow, so it starts again when it passed 64 KiB
@@ -575,7 +593,7 @@ extern "C" void ntrc_igmBootReport(void)
     }
 }
 
-extern "C" void ntrc_igmViewUpdate(void)
+static void viewUpdateWork(void)
 {
     logDrain();
     heartbeat();
@@ -608,4 +626,14 @@ extern "C" void ntrc_igmViewReset(void)
     sOpenPending = false;
     sMovePending = false;
     sState = IGM_VIEW_NONE;
+}
+
+extern "C" void ntrc_igmBootReport(void)
+{
+    runOnBigStack(bootReportWork);
+}
+
+extern "C" void ntrc_igmViewUpdate(void)
+{
+    runOnBigStack(viewUpdateWork);
 }
