@@ -587,9 +587,28 @@ static void posSave(u32 key, u32 len, u32 top)
     f_close(&sPosFile);
 }
 
+// every line is an open of the file for appending (the end is found through the chain of clusters): a long log is slow,
+// so it starts again when it passed 64 KiB. Done in the first session, not at the start (the game is paused then).
+static void logTrim(void)
+{
+    static bool done;
+    if (done || !sIsSdCardMounted)
+        return;
+    done = true;
+    fsForgetCache();
+    if (f_open(&sLogFile, "0:/igm.log", FA_READ) == FR_OK)
+    {
+        const bool tooLong = f_size(&sLogFile) > 64 * 1024;
+        f_close(&sLogFile);
+        if (tooLong && f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
+            f_close(&sLogFile);
+    }
+}
+
 static void doOpen(void)
 {
     STEP(0x10);
+    logTrim();
     fsForgetCache();
     closeFile();
     igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
@@ -1005,15 +1024,6 @@ static void startHangTick(void)
 // After the start: when the last stop was a fault, the log says where
 static void bootReportWork(void)
 {
-    // every line is an open of the file for appending (the end is found through the chain of clusters): a long log
-    // is slow, so it starts again when it passed 64 KiB
-    if (sIsSdCardMounted && f_open(&sLogFile, "0:/igm.log", FA_READ) == FR_OK)
-    {
-        const bool tooLong = f_size(&sLogFile) > 64 * 1024;
-        f_close(&sLogFile);
-        if (tooLong && f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
-            f_close(&sLogFile);
-    }
     bool afterReset = true;
     if (watchdog_hw->scratch[0] == IGM_HANG_MAGIC)
     {
@@ -1037,8 +1047,9 @@ static void bootReportWork(void)
     }
     else
     {
+        // a plain start writes nothing: the DS (its launcher) uses the same card just now, and so far every write here
+        // that was not in a session was a risk for nothing
         afterReset = false;
-        igmLog("start");
     }
     // what the chip did before it stopped, oldest first, eight to a line
     if (afterReset && sFr.magic == FR_MAGIC)
