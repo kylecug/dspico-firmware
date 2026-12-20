@@ -917,17 +917,6 @@ static void heartbeat(void)
         sHeartbeatMs = now;
         sHeartbeatSignature = signature;
     }
-    // no session, but the DS does something (the main loop turns): a line every ten seconds, so a freeze of the game
-    // can be told from a freeze of this side
-    static u32 idleMs, idleLoops;
-    if (sState == IGM_VIEW_NONE && gMainLoops != idleLoops && now - idleMs >= 10000)
-    {
-        idleMs = now;
-        idleLoops = gMainLoops;
-        igmLog("idle: card %04X, deferred %u, turns %u, last cmd %08X, defer %u, unaligned %u", (unsigned)gSdCard.DebugInfo(),
-            (unsigned)ntrc_sdDeferredPending(), (unsigned)gMainLoops, (unsigned)watchdog_hw->scratch[3],
-            (unsigned)gSdDeferCount, (unsigned)gSdUnalignedCount);
-    }
 }
 
 // ---- a fault of the cpu: where it was is kept in the scratch registers of the watchdog, the chip is reset by the
