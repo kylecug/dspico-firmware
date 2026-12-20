@@ -59,6 +59,10 @@ void ntrc_igmCloseCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio);
 void ntrc_igmInstallFaultHandler(void);
 void ntrc_igmBootReport(void);
 
+/// @brief Runs the main loop on a stack of its own (never returns), and tells the card the deferred reads.
+void ntrc_igmRunLoopOnBigStack(void (*loop)(void));
+void ntrc_sdStartDeferred(void);
+
 /// @brief Main loop work: opening, moving and drawing.
 void ntrc_igmViewUpdate(void);
 

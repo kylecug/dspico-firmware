@@ -10,6 +10,8 @@
 #include "pico/time.h"
 #include "hardware/structs/watchdog.h"
 #include "hardware/watchdog.h"
+#include "hardware/clocks.h"
+#include "hardware/structs/clocks.h"
 #include "hardware/structs/psm.h"
 #include "hardware/structs/scb.h"
 
@@ -25,6 +27,8 @@
 // Everything that takes time is left to the main loop; the handlers run in the pio irq.
 
 extern bool sIsSdCardMounted;
+extern "C" void ntrc_sdStartDeferred(void);
+extern volatile u32 gSdDeferCount;
 extern "C" const u8 gIgmFont[];
 // (an assembler constant, not a variable: its address is the size, as gDefaultRomSize of romData.h)
 extern "C" const u8 gIgmFontSize[];
@@ -56,49 +60,83 @@ static volatile u8 sLogHead, sLogTail;
 static u32 sLogStage[128] __attribute__((aligned(4)));
 static FIL sLogFile;
 
-// While the main loop works on a request (the sd card, the layout) the watchdog is armed: when it hangs the chip is
-// reset after two seconds, and where it was stays in scratch 1 (the step of the work) and 2 (the step of a log write)
-// to be told in the log after the start.
+// While the main loop works (the sd card, the layout, the log) the watchdog is armed: when it hangs the chip is reset
+// after two seconds, and where it was stays in the scratch registers to be told in the log after the start:
+//   scratch 1: the step of the work                 scratch 2 bits 0..7: the step of a log write,
+//   scratch 2 bits 8..15: the wait for the card in disk_read / disk_write (diskio.cpp)
+//   scratch 3: the last command the pio irq took (LASTCMD), or the busy-card fault marker of ntrCardRomGameSd.cpp
+// (scratch 4 to 7 are left alone: the boot rom reads them after a watchdog reset.)
 #define STEP(n) (watchdog_hw->scratch[1] = (n))
-#define LOGSTEP(n) (watchdog_hw->scratch[2] = (n))
+#define LOGSTEP(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFFu) | (u32)(n))
+#define LASTCMD(n) (watchdog_hw->scratch[3] = 0xC0000000u | (u32)(n))
 
-// The stack of the main loop is short: it ends at __StackTop (0x20042000) and below it lie the functions of scratch y
-// (up to __scratch_y_end__), which a deeper stack overwrites (the cause of the hangs of the reader). The deepest sp
-// seen is kept and told in the log.
-extern "C" char __scratch_y_end__;
-static u32 sMinSp = 0xFFFFFFFFu;
+// All the work on the sd card (FatFs, the log) and the main loop itself run on a stack of their own in main memory:
+// the stack of the start ends at 0x20042000 with only 464 bytes before the functions of scratch y (the cause of the
+// first hangs of the reader), and the call chain of a write to the card is deeper than that. The stack is painted at
+// the start, and how far the paint is gone tells the deepest use.
+#define BIG_STACK_SIZE 6144
+static u8 sBigStack[BIG_STACK_SIZE] __attribute__((aligned(8)));
 
-// All the work on the sd card (FatFs, the log) runs on a stack of its own in main memory: the call chain of a write to
-// the card is deeper than the 464 bytes of the main stack, and what lies below that stack is code that is in use.
-static u8 sBigStack[4096] __attribute__((aligned(8)));
+static bool onBigStack(void)
+{
+    u32 sp;
+    __asm volatile("mov %0, sp" : "=r"(sp));
+    return sp > (u32)sBigStack && sp <= (u32)sBigStack + BIG_STACK_SIZE;
+}
 
 static void runOnBigStack(void (*fn)(void))
 {
-    register u32 top __asm("r0") = ((u32)sBigStack + sizeof(sBigStack)) & ~7u;
-    register void (*func)(void) __asm("r1") = fn;
+    if (onBigStack())
+    {
+        fn();
+        return;
+    }
+    // r4 keeps the old sp over the call (a callee saved register); the compiler is told it is used
+    u32 top = ((u32)sBigStack + BIG_STACK_SIZE) & ~7u;
     __asm volatile(
         "mov r4, sp\n"
-        "mov sp, r0\n"
-        "blx r1\n"
+        "mov sp, %0\n"
+        "blx %1\n"
         "mov sp, r4\n"
-        : "+r"(top), "+r"(func)
+        : "+l"(top), "+l"(fn)
         :
         : "r2", "r3", "r4", "r12", "lr", "memory", "cc");
 }
 
-static inline void stackSample(void)
+// The main loop, called once from main(): paints the stack, moves sp to it and never returns.
+extern "C" void ntrc_igmRunLoopOnBigStack(void (*loop)(void))
 {
-    u32 sp;
-    __asm volatile("mov %0, sp" : "=r"(sp));
-    if (sp < sMinSp)
-        sMinSp = sp;
+    memset(sBigStack, 0xA5, sizeof(sBigStack));
+    const u32 top = ((u32)sBigStack + BIG_STACK_SIZE) & ~7u;
+    __asm volatile("mov sp, %0\n bx %1\n" : : "r"(top), "r"(loop));
+    __builtin_unreachable();
+}
+
+// the bytes of the big stack that were used at most
+static u32 stackUsed(void)
+{
+    u32 i = 0;
+    while (i < BIG_STACK_SIZE && sBigStack[i] == 0xA5)
+        i++;
+    return BIG_STACK_SIZE - i;
+}
+
+static void watchdogFeed(void)
+{
+    watchdog_hw->load = 2000 * 1000 * 2; // two seconds (the counter counts down by two a tick on the rp2040)
 }
 
 static void watchdogArm(void)
 {
+    // the power saving (powerSaving.c) switches the clock of the watchdog off while the chip is awake and while it
+    // sleeps: the watchdog never counted, which is why no hang was ever reset. It is on for as long as it is armed.
+    hw_set_bits(&clocks_hw->wake_en1, CLOCKS_WAKE_EN1_CLK_SYS_WATCHDOG_BITS);
+    hw_set_bits(&clocks_hw->sleep_en1, CLOCKS_SLEEP_EN1_CLK_SYS_WATCHDOG_BITS);
+    // (the timer too: with its clock off the time stamps of the log stood still during the work)
+    hw_set_bits(&clocks_hw->wake_en1, CLOCKS_WAKE_EN1_CLK_SYS_TIMER_BITS);
     watchdog_start_tick(12); // 12 MHz crystal: the counter of the watchdog runs only when its tick runs
     psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
-    watchdog_hw->load = 2000 * 1000 * 2; // two seconds (the counter counts down by two a tick on the rp2040)
+    watchdogFeed();
     watchdog_hw->ctrl |= WATCHDOG_CTRL_ENABLE_BITS;
 }
 
@@ -123,6 +161,7 @@ static void logAppend(const char* line)
     LOGSTEP(3);
     f_close(&sLogFile);
     LOGSTEP(0);
+    watchdogFeed();
 }
 
 static void igmLog(const char* fmt, ...)
@@ -133,31 +172,44 @@ static void igmLog(const char* fmt, ...)
     va_start(args, fmt);
     n += vsnprintf(text + n, sizeof(text) - n - 2, fmt, args);
     va_end(args);
+    if (n > (int)sizeof(text) - 2)
+        n = (int)sizeof(text) - 2;
     text[n++] = '\n';
     text[n] = 0;
     logAppend(text);
 }
 
-// the records the DS sent
+// the records the DS sent: all that are waiting go to the card in one write (a write is 30 to 50 ms; the card is busy
+// for the game that long)
 static void logDrain(void)
 {
+    static char batch[1024];
     while (sLogTail != sLogHead)
     {
-        const u32* slot = sLogRing[sLogTail];
-        static char text[176];
-        int n = snprintf(text, sizeof(text), "%8u ds:", (unsigned)(time_us_32() / 1000));
-        u32 count = slot[1] > 14 ? 14 : slot[1];
-        for (u32 i = 0; i < count; i++)
-            n += snprintf(text + n, sizeof(text) - n - 2, " %08X", (unsigned)slot[2 + i]);
-        text[n++] = '\n';
-        text[n] = 0;
-        logAppend(text);
-        sLogTail = (sLogTail + 1) & 15;
+        STEP(0x50);
+        u32 used = 0;
+        while (sLogTail != sLogHead && used + 180 <= sizeof(batch))
+        {
+            const u32* slot = sLogRing[sLogTail];
+            int n = snprintf(batch + used, 120, "%8u ds:", (unsigned)(time_us_32() / 1000));
+            u32 count = slot[1] > 14 ? 14 : slot[1];
+            for (u32 i = 0; i < count && n < 100; i++)
+                n += snprintf(batch + used + n, 120 - n, " %08X", (unsigned)slot[2 + i]);
+            if (n > 118)
+                n = 118;
+            batch[used + n++] = '\n';
+            used += n;
+            sLogTail = (sLogTail + 1) & 15;
+        }
+        batch[used] = 0;
+        logAppend(batch);
+        watchdogFeed();
     }
 }
 
 extern "C" void __time_critical_func(ntrc_igmLogCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x12);
     ntrc_beginRead(pio, 512);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
@@ -178,6 +230,7 @@ static void __time_critical_func(logPayloadComplete)(ntr_rom_emu_t* romEmu)
 
 extern "C" void __time_critical_func(ntrc_igmLogCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x13);
     ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, sLogStage, 512, logPayloadComplete);
 }
 
@@ -200,6 +253,7 @@ static volatile u32 sViewPercent, sViewKiB;
 // ------------------------------------------------------------------- OPEN
 extern "C" void __time_critical_func(ntrc_igmOpenCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x14);
     ntrc_beginRead(pio, 512);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
@@ -217,17 +271,20 @@ static void __time_critical_func(openPayloadComplete)(ntr_rom_emu_t* romEmu)
 
 extern "C" void __time_critical_func(ntrc_igmOpenCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x15);
     ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, sOpenBuf, 512, openPayloadComplete);
 }
 
 // ------------------------------------------------------------------- VIEW
 extern "C" void __time_critical_func(ntrc_igmViewCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x16);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
 
 extern "C" void __time_critical_func(ntrc_igmViewCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x17);
     ntrc_noPayload(pio);
     sCntView++;
     if (sState == IGM_VIEW_READY)
@@ -244,6 +301,7 @@ extern "C" void __time_critical_func(ntrc_igmViewCmd1)(ntr_rom_emu_t* romEmu, u3
 // ------------------------------------------------------------------ STATUS
 extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x18);
     u32 value;
     switch (word & 0xFF)
     {
@@ -263,12 +321,14 @@ extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, 
 
 extern "C" void __time_critical_func(ntrc_igmStatusCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x19);
     ntrc_finishGameNoScrambleCmd1(romEmu);
 }
 
 // -------------------------------------------------------------------- PAGE
 extern "C" void __time_critical_func(ntrc_igmPageCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x1A);
     const u32 block = word & 0xFFFFF;
     sCntPage++;
     ntrc_beginWrite(pio, 512);
@@ -287,17 +347,20 @@ extern "C" void __time_critical_func(ntrc_igmPageCmd0)(ntr_rom_emu_t* romEmu, u3
 
 extern "C" void __time_critical_func(ntrc_igmPageCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x1B);
     ntrc_finishGameNoScrambleCmd1(romEmu);
 }
 
 // ------------------------------------------------------------------- CLOSE
 extern "C" void __time_critical_func(ntrc_igmCloseCmd0)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x1C);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
 
 extern "C" void __time_critical_func(ntrc_igmCloseCmd1)(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
+    LASTCMD(0x1D);
     ntrc_noPayload(pio);
     sCntClose++;
     sClosePending = true;
@@ -310,7 +373,6 @@ static int getByte(void* ctx, u32 off)
 {
     if (off - sWindowOffset >= sWindowLength)
     {
-        stackSample();
         const u32 back = off < sWindowOffset ? WINDOW_SIZE - 128 : 128;
         const u32 base = off > back ? off - back : 0;
         UINT read = 0;
@@ -357,13 +419,8 @@ static void closeFile(void)
 
 static void draw(void)
 {
-    stackSample();
-    sMinSp = 0xFFFFFFFFu;
     igm_draw_view(&sFont, &sSrc, sStart, sTop, sName, sPage, &sView);
-    stackSample();
-    // the room left between the deepest sp seen and the end of the big stack
-    igmLog("stack: lowest sp %08X, big stack from %08X, room %d", (unsigned)sMinSp, (unsigned)(u32)sBigStack,
-        (int)sMinSp - (int)(u32)sBigStack);
+    igmLog("stack: used %u of %u", (unsigned)stackUsed(), (unsigned)BIG_STACK_SIZE);
     const u32 span = sSrc.len > sStart ? sSrc.len - sStart : 1;
     sViewPercent = igm_percent(sTop - sStart, span);
     sViewKiB = sSrc.len >> 10;
@@ -371,7 +428,6 @@ static void draw(void)
 
 static void fail(u8 error)
 {
-    watchdogDisarm();
     igmLog("fail %u", (unsigned)error);
     closeFile();
     sError = error;
@@ -380,7 +436,6 @@ static void fail(u8 error)
 
 static void doOpen(void)
 {
-    watchdogArm();
     STEP(0x10);
     closeFile();
     igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
@@ -447,7 +502,6 @@ static void doOpen(void)
     STEP(0x1B);
     sError = IGM_VE_OK;
     sState = IGM_VIEW_READY;
-    watchdogDisarm();
 }
 
 static u32 prevLine(u32 off)
@@ -458,7 +512,6 @@ static u32 prevLine(u32 off)
 
 static void doMove(void)
 {
-    watchdogArm();
     STEP(0x30);
     const u32 move = sMove, arg = sMoveArg;
     igmLog("move %u arg %u, top %u", (unsigned)move, (unsigned)arg, (unsigned)sTop);
@@ -516,7 +569,6 @@ static void doMove(void)
     STEP(0x32);
     igmLog("moved: top %u next %u", (unsigned)sTop, (unsigned)sView.next);
     sState = IGM_VIEW_READY;
-    watchdogDisarm();
 }
 
 // A line every half second while there is a session or something came: the firmware is alive, and what it got.
@@ -528,9 +580,9 @@ static void heartbeat(void)
     const u32 now = time_us_32() / 1000;
     if ((sState != IGM_VIEW_NONE || signature != sHeartbeatSignature) && now - sHeartbeatMs >= 2000)
     {
-        igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X",
+        igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X | defer %u stack %u",
             (unsigned)sState, (unsigned)sError, (unsigned)sSeq, (unsigned)sCntOpen, (unsigned)sCntView,
-            (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus);
+            (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus, (unsigned)gSdDeferCount, (unsigned)stackUsed());
         sHeartbeatMs = now;
         sHeartbeatSignature = signature;
     }
@@ -545,7 +597,7 @@ extern "C" __attribute__((used)) void igmFaultC(u32* frame)
     watchdog_hw->scratch[0] = IGM_FAULT_MAGIC;
     watchdog_hw->scratch[1] = frame[6]; // pc
     watchdog_hw->scratch[2] = frame[5]; // lr
-    watchdog_hw->scratch[3] = frame[0]; // r0
+    // (scratch 3 keeps the last command of the pio irq or the busy-card marker: more useful than r0)
     psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
     watchdog_hw->ctrl = WATCHDOG_CTRL_TRIGGER_BITS;
     for (;;)
@@ -578,12 +630,13 @@ static void bootReportWork(void)
     }
     if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
     {
-        igmLog("RESET BY THE WATCHDOG: step %02X, log step %u", (unsigned)watchdog_hw->scratch[1],
-            (unsigned)watchdog_hw->scratch[2]);
+        igmLog("RESET BY THE WATCHDOG: step %02X, log step %u, card wait %02X, last cmd %08X",
+            (unsigned)watchdog_hw->scratch[1], (unsigned)(watchdog_hw->scratch[2] & 0xFF),
+            (unsigned)((watchdog_hw->scratch[2] >> 8) & 0xFF), (unsigned)watchdog_hw->scratch[3]);
     }
     else if (watchdog_hw->scratch[0] == IGM_FAULT_MAGIC)
     {
-        igmLog("RESET AFTER A FAULT: pc %08X lr %08X r0 %08X", (unsigned)watchdog_hw->scratch[1],
+        igmLog("RESET AFTER A FAULT: pc %08X lr %08X, last cmd %08X", (unsigned)watchdog_hw->scratch[1],
             (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
         watchdog_hw->scratch[0] = 0;
     }
@@ -595,22 +648,31 @@ static void bootReportWork(void)
 
 static void viewUpdateWork(void)
 {
+    // the whole of it is under the watchdog: a hang anywhere in the card, the log or the layout ends in a reset and a
+    // report with the place
+    watchdogArm();
+    STEP(0x40);
     logDrain();
     heartbeat();
     if (sClosePending)
     {
         sClosePending = false;
+        const bool wasOpen = sFileOpen || sState != IGM_VIEW_NONE;
+        if (wasOpen)
+            igmLog("close requested");
+        STEP(0x41);
         closeFile();
+        STEP(0x42);
         sState = IGM_VIEW_NONE;
-        return;
+        if (wasOpen)
+            igmLog("closed, no session; stack used %u", (unsigned)stackUsed());
     }
-    if (sOpenPending)
+    else if (sOpenPending)
     {
         sOpenPending = false;
         doOpen();
-        return;
     }
-    if (sMovePending)
+    else if (sMovePending)
     {
         sMovePending = false;
         if (sFileOpen)
@@ -618,6 +680,8 @@ static void viewUpdateWork(void)
         else
             sState = IGM_VIEW_NONE;
     }
+    STEP(0);
+    watchdogDisarm();
 }
 
 extern "C" void ntrc_igmViewReset(void)

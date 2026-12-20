@@ -12,6 +12,10 @@
 #include "pico/stdlib.h"
 #include "ff.h"			/* Obtains integer types */
 #include "diskio.h"		/* Declarations of disk functions */
+#include "hardware/structs/watchdog.h"
+
+// Where a wait for the card is (kept over a watchdog reset, the log tells it after the start): bits 8..15 of scratch 2.
+#define IO_SPIN(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFF00u) | ((u32)(n) << 8))
 
 /* Definitions of physical drive number for each drive */
 #define DEV_SD		0
@@ -71,7 +75,12 @@ extern "C" DRESULT __time_critical_func(disk_read) (
     {
         case DEV_SD:
         {
-            while (!gSdCard.TryReadSectorsSync(buff, sector, count));
+            // when the card is busy with something begun elsewhere (the game reads it through the pio irq) that has to be
+            // worked off first: without Update() here the wait never ends, the begun read is not served by anyone
+            IO_SPIN(0x51);
+            while (!gSdCard.TryReadSectorsSync(buff, sector, count))
+                gSdCard.Update();
+            IO_SPIN(0);
             return RES_OK;
         }
     }
@@ -101,7 +110,10 @@ extern "C" DRESULT disk_write (
     {
         case DEV_SD:
         {
-            while (!gSdCard.TryWriteSectorsSync(buff, sector, count));
+            IO_SPIN(0x52);
+            while (!gSdCard.TryWriteSectorsSync(buff, sector, count))
+                gSdCard.Update();
+            IO_SPIN(0);
             return RES_OK;
         }
     }

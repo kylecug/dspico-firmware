@@ -263,6 +263,22 @@ static inline void earlyGpioInit(void)
 #endif
 }
 
+static void mainLoop(void)
+{
+    while (1)
+    {
+        ntrc_sdStartDeferred(); // a read of the game that came while the card was busy
+        gSdCard.Update();
+        gSdCard.Update();
+        ntrc_igmUpdate();
+        ntrc_igmViewUpdate();
+    #ifdef ENABLE_R4_MODE
+        ntrc_gameR4Update();
+    #endif
+        __wfi();
+    }
+}
+
 int __time_critical_func(main)()
 {
     bi_decl(bi_program_description("Ntr card emulator"));
@@ -366,15 +382,7 @@ int __time_critical_func(main)()
 
     pwr_initPowerSaving();
 
-    while (1)
-    {
-        gSdCard.Update();
-        gSdCard.Update();
-        ntrc_igmUpdate();
-        ntrc_igmViewUpdate();
-    #ifdef ENABLE_R4_MODE
-        ntrc_gameR4Update();
-    #endif
-        __wfi();
-    }
+    // the main loop runs on a stack of its own (the stack of the start has 464 bytes before the code of scratch y)
+    ntrc_igmRunLoopOnBigStack(mainLoop);
+    return 0;
 }

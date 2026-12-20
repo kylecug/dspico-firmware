@@ -1,6 +1,7 @@
 #pragma once
 #include "rp2040_sdio.h"
 #include "SdCardInfo.h"
+#include "hardware/sync.h"
 
 class SdCard
 {
@@ -24,8 +25,12 @@ public:
     /// @return \c true if starting the read was successful, or \c false otherwise.
     bool TryBeginReadSectors(u8* dst, u32 sector, u32 count)
     {
+        // atomic: the main loop (FatFs) and the pio irq (the game reads the card) both begin operations, the one that
+        // comes second must see the card as busy and not overwrite what the first set up
+        const u32 irqState = save_and_disable_interrupts();
         if (!IsReady())
         {
+            restore_interrupts(irqState);
             return false;
         }
 
@@ -35,6 +40,7 @@ public:
         _sectorsCompleted = 0;
         _cancelRequested = false;
         _state = State::ReadBegin;
+        restore_interrupts(irqState);
         return true;
     }
 
@@ -48,8 +54,10 @@ public:
     /// @return \c true if starting the write was successful, or \c false otherwise.
     bool TryBeginWriteSectors(const u8* src, u32 sector, u32 count, bool keepSequentialWriteOpen)
     {
+        const u32 irqState = save_and_disable_interrupts();
         if (!IsReady())
         {
+            restore_interrupts(irqState);
             return false;
         }
 
@@ -60,6 +68,7 @@ public:
         _cancelRequested = false;
         _keepSequentialWriteOpen = keepSequentialWriteOpen;
         _state = State::WriteBegin;
+        restore_interrupts(irqState);
         return true;
     }
 

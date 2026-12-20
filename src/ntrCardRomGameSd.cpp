@@ -4,6 +4,44 @@
 #include "ntrCardRom.h"
 #include "ntrCardRomGameNoScramble.h"
 #include "ntrCardRomGameIgm.h"
+#include "hardware/structs/watchdog.h"
+#include "hardware/sync.h"
+
+// A read of the game that comes while the main loop uses the card (the log of the in-game menu, FatFs) is not started
+// and not a fault: it is kept here and started as soon as the card is free (by the next status poll of the game or by
+// the main loop). The game polls the status anyway, it only waits a little longer.
+static volatile bool sDeferredValid = false;
+static u8* sDeferredDst;
+static u32 sDeferredSector;
+volatile u32 gSdDeferCount = 0;
+
+extern "C" void __time_critical_func(ntrc_sdStartDeferred)(void)
+{
+    const u32 irqState = save_and_disable_interrupts();
+    if (sDeferredValid && gSdCard.TryBeginReadSectors(sDeferredDst, sDeferredSector, 1))
+        sDeferredValid = false;
+    restore_interrupts(irqState);
+}
+
+static void __time_critical_func(beginReadOrDefer)(u8* dst, u32 sector)
+{
+    const u32 irqState = save_and_disable_interrupts();
+    if (gSdCard.TryBeginReadSectors(dst, sector, 1))
+    {
+        sDeferredValid = false;
+    }
+    else
+    {
+        sDeferredDst = dst;
+        sDeferredSector = sector;
+        sDeferredValid = true;
+        gSdDeferCount++;
+    }
+    restore_interrupts(irqState);
+}
+
+// the places that still fault when the card is busy: the marker tells in the log after the reset which one
+#define SD_BUSY_FAULT(n) (watchdog_hw->scratch[3] = 0xB0000000u | (n))
 
 static u8 sSdSectorBuf[1024];
 static u32 sCurSdSector = 0xFFFFFFFF;
@@ -26,10 +64,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu
         sSdSectorBuffersSectors[0] = 0xFFFFFFFF;
         sSdSectorBuffersSectors[1] = 0xFFFFFFFF;
         sBufferIndex = 0;
-        if (!gSdCard.TryBeginReadSectors(&sSdSectorBuf[0], sReadSector, 1))
-        {
-            __breakpoint();
-        }
+        beginReadOrDefer(&sSdSectorBuf[0], sReadSector);
         sReadBusy = true;
     }
     ntrc_finishGameNoScrambleCmd1(romEmu);
@@ -54,7 +89,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
         {
             sdReady = true;
         }
-        else if (sReadBusy && gSdCard.IsReady())
+        else if (ntrc_sdStartDeferred(), sReadBusy && !sDeferredValid && gSdCard.IsReady())
         {
             sSdSectorBuffersSectors[sBufferIndex] = sReadSector;
             sdReady = true;
@@ -73,6 +108,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
     {
         if (!gSdCard.TryBeginWriteSectors(&sSdSectorBuf[sBufferIndex * 512], sNextWriteSector, 1, !sNextWriteIsLast))
         {
+            SD_BUSY_FAULT(1);
             __breakpoint();
         }
 
@@ -94,10 +130,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdDataCmd0(ntr_rom_emu_t* romEmu
 
     if (!sReadBusy)
     {
-        if (!gSdCard.TryBeginReadSectors(&sSdSectorBuf[sBufferIndex * 512], sReadSector, 1))
-        {
-            __breakpoint();
-        }
+        beginReadOrDefer(&sSdSectorBuf[sBufferIndex * 512], sReadSector);
         sReadBusy = true;
     }
 
@@ -134,6 +167,7 @@ static void __scratch_y("cpu0") sdWritePayloadComplete(ntr_rom_emu_t* romEmu)
     {
         if (!gSdCard.TryBeginWriteSectors(sSdSectorBuf, romEmu->cmd1, 1, !isLast))
         {
+            SD_BUSY_FAULT(2);
             __breakpoint();
         }
         sWriteBusy = true;
@@ -188,6 +222,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameR4StartSdReadCmd0(ntr_rom_emu_t* ro
         {
             if (!gSdCard.TryBeginReadSectors(sSdSectorBuf, sector, 1))
             {
+                SD_BUSY_FAULT(3);
                 __breakpoint();
             }
             sCurSdSector = sector;
@@ -222,6 +257,7 @@ static void __scratch_y("cpu0") r4SdWritePayloadComplete(ntr_rom_emu_t* romEmu)
 {
     if (__builtin_expect(!gSdCard.TryBeginWriteSectors(sSdSectorBuf, (romEmu->cmd0 << 8) >> 9, 1, false), false))
     {
+        SD_BUSY_FAULT(4);
         __breakpoint();
     }
 }
