@@ -29,6 +29,7 @@
 extern bool sIsSdCardMounted;
 extern "C" void ntrc_sdStartDeferred(void);
 extern volatile u32 gSdDeferCount;
+extern volatile u32 gSdUnalignedCount;
 extern "C" const u8 gIgmFont[];
 // (an assembler constant, not a variable: its address is the size, as gDefaultRomSize of romData.h)
 extern "C" const u8 gIgmFontSize[];
@@ -41,7 +42,7 @@ static volatile u32 sCntOpen, sCntView, sCntStatus, sCntPage, sCntClose, sCntLog
 
 static u8 sPage[IGM_PAGE_BYTES] __attribute__((aligned(4)));
 static u32 sOpenBuf[512 / 4] __attribute__((aligned(4)));
-static u8 sWindow[WINDOW_SIZE];
+static u8 sWindow[WINDOW_SIZE] __attribute__((aligned(4)));
 static u32 sWindowOffset, sWindowLength;
 
 static FIL sFile;
@@ -70,9 +71,30 @@ static FIL sLogFile;
 // of ntrc_igmHangTick looks at it.
 volatile u32 gIgmProgress;
 static volatile bool sBusy; // in the work of ntrc_igmViewUpdate
-#define STEP(n) (watchdog_hw->scratch[1] = (n), gIgmProgress++)
+
+// The flight recorder: the last 32 things that happened (a step of the work, a read of the card with its sector, a
+// command of the DS) in memory that is not cleared when the chip restarts. After a restart that was not a power on the
+// log gets them, so the place of a hang or a fault is known even when nothing could be written before it.
+//   codes: 01 step   02/03 read of the card (aligned / not)   04/05 write   10 command of the pio irq   20 self test
+typedef struct
+{
+    u32 magic;
+    u32 idx;
+    u32 e[32];
+} fr_t;
+#define FR_MAGIC 0x31524649u // 'IFR1'
+static fr_t __uninitialized_ram(sFr);
+static bool sFrLive;
+extern "C" void __time_critical_func(igmFr)(u32 code, u32 arg)
+{
+    if (!sFrLive)
+        return;
+    sFr.e[sFr.idx & 31] = (code << 24) | (arg & 0xFFFFFF);
+    sFr.idx++;
+}
+#define STEP(n) (watchdog_hw->scratch[1] = (n), gIgmProgress++, igmFr(0x01, (n)))
 #define LOGSTEP(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFFu) | (u32)(n))
-#define LASTCMD(n) (watchdog_hw->scratch[3] = 0xC0000000u | (u32)(n))
+#define LASTCMD(n) (watchdog_hw->scratch[3] = 0xC0000000u | (u32)(n), igmFr(0x10, (n)))
 
 // All the work on the sd card (FatFs, the log) and the main loop itself run on a stack of their own in main memory:
 // the stack of the start ends at 0x20042000 with only 464 bytes before the functions of scratch y (the cause of the
@@ -172,19 +194,36 @@ static void logAppend(const char* line)
     watchdogFeed();
 }
 
-static void igmLog(const char* fmt, ...)
+static bool sQuiet; // the self test keeps the log short: only what it writes itself (stLog) goes in
+
+static void logV(const char* fmt, va_list args)
 {
-    static char text[176]; // static: the stack of the main loop is small (see stackReport)
+    static char text[176]; // static: the stack of the main loop is small
     int n = snprintf(text, sizeof(text), "%8u fw: ", (unsigned)(time_us_32() / 1000));
-    va_list args;
-    va_start(args, fmt);
     n += vsnprintf(text + n, sizeof(text) - n - 2, fmt, args);
-    va_end(args);
     if (n > (int)sizeof(text) - 2)
         n = (int)sizeof(text) - 2;
     text[n++] = '\n';
     text[n] = 0;
     logAppend(text);
+}
+
+static void igmLog(const char* fmt, ...)
+{
+    if (sQuiet)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    logV(fmt, args);
+    va_end(args);
+}
+
+static void stLog(const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    logV(fmt, args);
+    va_end(args);
 }
 
 // the records the DS sent: all that are waiting go to the card in one write (a write is 30 to 50 ms; the card is busy
@@ -656,6 +695,166 @@ static void doMove(void)
     sState = IGM_VIEW_READY;
 }
 
+// ---- the end of a session: the place is kept, the file closed
+static void doClose(void)
+{
+    const bool wasOpen = sFileOpen || sState != IGM_VIEW_NONE;
+    if (wasOpen)
+        igmLog("close requested");
+    STEP(0x41);
+    if (sFileOpen && sState != IGM_VIEW_ERROR && sTop != sPosOpenTop)
+    {
+        posSave(sPosKey, sSrc.len, sTop);
+        igmLog("place saved: %u", (unsigned)sTop);
+    }
+    STEP(0x43);
+    closeFile();
+    STEP(0x42);
+    sState = IGM_VIEW_NONE;
+    if (wasOpen)
+        igmLog("closed, no session; stack used %u", (unsigned)stackUsed());
+}
+
+// ---- the self test: when 0:/igm.selftest starts with RUN (the second line is the path of a text) the firmware opens
+// the text five seconds after the start and goes through every kind of move and a few hundred jumps by itself, the way
+// the DS would ask, then through the memory of the place and the errors of a missing file. Nothing of the DS is needed.
+// The file is made STARTED before the run and DONE after it, so a crash cannot make it run again at every start.
+// The log gets the summary; what went on in the last steps before a crash is in the flight recorder.
+static bool sSelfTestChecked;
+static u32 sStRng, sStFails, sStSteps, sStMaxUs;
+
+static u32 stRnd(void)
+{
+    sStRng = sStRng * 1664525u + 1013904223u;
+    return sStRng >> 8;
+}
+
+static void stFail(const char* what, u32 a, u32 b)
+{
+    sStFails++;
+    stLog("SELFTEST FAIL %s %u %u (step %u)", what, (unsigned)a, (unsigned)b, (unsigned)sStSteps);
+}
+
+static void stMove(u32 move, u32 arg)
+{
+    sStSteps++;
+    igmFr(0x20, (sStSteps << 8) | move);
+    if (sStSteps % 25 == 1)
+        stLog("st %u: move %u arg %u top %u", (unsigned)sStSteps, (unsigned)move, (unsigned)arg, (unsigned)sTop);
+    sMove = move;
+    sMoveArg = arg;
+    const u32 t0 = time_us_32();
+    doMove();
+    const u32 dt = time_us_32() - t0;
+    if (dt > sStMaxUs)
+        sStMaxUs = dt;
+    if (sState != IGM_VIEW_READY)
+        stFail("state", sState, move);
+    if (sTop < sStart || sTop > sSrc.len)
+        stFail("top", sTop, move);
+    if (sView.next < sTop)
+        stFail("next", sView.next, sTop);
+    // the DS may need the card meanwhile (the launcher reads it while this runs)
+    ntrc_sdStartDeferred();
+    gSdCard.Update();
+    watchdogFeed();
+}
+
+static bool stOpen(const char* path)
+{
+    memset(sOpenBuf, 0, sizeof(sOpenBuf));
+    memcpy(sOpenBuf, "IGMS", 4);
+    strncpy((char*)sOpenBuf + 8, path, 512 - 9);
+    sError = IGM_VE_OK;
+    sState = IGM_VIEW_BUSY;
+    doOpen();
+    return sState == IGM_VIEW_READY;
+}
+
+static void stMarker(const char* head, const char* path)
+{
+    static char text[300];
+    snprintf(text, sizeof(text), "%s\n%s\n", head, path);
+    if (f_open(&sPosFile, "0:/igm.selftest", FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return;
+    UINT written;
+    f_write(&sPosFile, text, (UINT)strlen(text), &written);
+    f_close(&sPosFile);
+}
+
+static void selfTestRun(const char* path)
+{
+    stLog("SELFTEST begin: %s (unaligned reads so far %u)", path, (unsigned)gSdUnalignedCount);
+    sStFails = sStSteps = sStMaxUs = 0;
+    sStRng = 0x1234567;
+    const u32 t0 = time_us_32();
+    if (!stOpen(path))
+    {
+        stLog("SELFTEST FAIL open: error %u", (unsigned)sError);
+        return;
+    }
+    sQuiet = true;
+    // every kind of move, in an order that goes to both ends of the text and back
+    static const u8 seq[][2] = {{1, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {3, 0}, {4, 0}, {10, 0},
+        {9, 0}, {10, 0}, {10, 0}, {9, 0}, {7, 0}, {7, 7}, {7, 53}, {7, 99}, {7, 100}, {6, 0}, {4, 0}, {2, 0}, {5, 0},
+        {0, 0}};
+    for (u32 i = 0; i < sizeof(seq) / sizeof(seq[0]); i++)
+        stMove(seq[i][0], seq[i][1]);
+    // jumps to places of every alignment
+    static const u8 kinds[] = {7, 9, 10, 3, 4, 2, 1, 6, 5, 9, 10};
+    for (u32 i = 0; i < 200; i++)
+    {
+        const u32 k = kinds[stRnd() % sizeof(kinds)];
+        stMove(k, k == 7 ? stRnd() % 101 : 0);
+    }
+    // the memory of the place: leave at 40 %, come back to the same line
+    stMove(7, 40);
+    const u32 topA = sTop;
+    doClose();
+    if (!stOpen(path))
+        stFail("reopen", sError, 0);
+    else if (topA > sStart && sTop != topA)
+        stFail("place", sTop, topA);
+    // and the reader starts at the top again for the real use
+    sTop = sStart;
+    sPosOpenTop = 0xFFFFFFFFu;
+    doClose();
+    // a text that is not there
+    if (stOpen("/igm-no-such-file.txt") || sError != IGM_VE_NOFILE)
+        stFail("missing file", sError, 0);
+    sState = IGM_VIEW_NONE;
+    sQuiet = false;
+    stLog("SELFTEST %s: %u steps, %u ms, longest step %u ms, unaligned reads %u, stack used %u, fails %u",
+        sStFails ? "FAIL" : "PASS", (unsigned)sStSteps, (unsigned)((time_us_32() - t0) / 1000),
+        (unsigned)(sStMaxUs / 1000), (unsigned)gSdUnalignedCount, (unsigned)stackUsed(), (unsigned)sStFails);
+}
+
+static void selfTestPoll(void)
+{
+    if (sSelfTestChecked || sState != IGM_VIEW_NONE || !sIsSdCardMounted || time_us_32() < 5000000u)
+        return;
+    sSelfTestChecked = true;
+    static char text[300];
+    UINT n = 0;
+    if (f_open(&sPosFile, "0:/igm.selftest", FA_READ) != FR_OK)
+        return;
+    f_read(&sPosFile, text, sizeof(text) - 1, &n);
+    f_close(&sPosFile);
+    text[n] = 0;
+    if (strncmp(text, "RUN", 3) != 0)
+        return;
+    char* path = strchr(text, '\n');
+    if (!path)
+        return;
+    path++;
+    for (char* q = path; *q; q++)
+        if (*q == '\r' || *q == '\n')
+            *q = 0;
+    stMarker("STARTED", path);
+    selfTestRun(path);
+    stMarker("DONE", path);
+}
+
 // A line every half second while there is a session or something came: the firmware is alive, and what it got.
 static u32 sHeartbeatMs, sHeartbeatSignature;
 
@@ -665,9 +864,9 @@ static void heartbeat(void)
     const u32 now = time_us_32() / 1000;
     if ((sState != IGM_VIEW_NONE || signature != sHeartbeatSignature) && now - sHeartbeatMs >= 2000)
     {
-        igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X | defer %u stack %u",
+        igmLog("hb st %u er %u sq %u | open %u view %u stat %u page %u close %u log %u | last stat %08X | defer %u unaligned %u stack %u",
             (unsigned)sState, (unsigned)sError, (unsigned)sSeq, (unsigned)sCntOpen, (unsigned)sCntView,
-            (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus, (unsigned)gSdDeferCount, (unsigned)stackUsed());
+            (unsigned)sCntStatus, (unsigned)sCntPage, (unsigned)sCntClose, (unsigned)sCntLog, (unsigned)sLastStatus, (unsigned)gSdDeferCount, (unsigned)gSdUnalignedCount, (unsigned)stackUsed());
         sHeartbeatMs = now;
         sHeartbeatSignature = signature;
     }
@@ -768,28 +967,50 @@ static void bootReportWork(void)
         if (tooLong && f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_CREATE_ALWAYS) == FR_OK)
             f_close(&sLogFile);
     }
+    bool afterReset = true;
     if (watchdog_hw->scratch[0] == IGM_HANG_MAGIC)
     {
-        igmLog("RESET AFTER A HANG: pc %08X lr %08X (see the map), last cmd %08X", (unsigned)watchdog_hw->scratch[1],
-            (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
+        igmLog("RESET AFTER A HANG: pc %08X lr %08X (see the map), last cmd %08X, reason %u",
+            (unsigned)watchdog_hw->scratch[1], (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3],
+            (unsigned)watchdog_hw->reason);
         watchdog_hw->scratch[0] = 0;
-    }
-    else if ((watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) && watchdog_hw->scratch[0] != IGM_FAULT_MAGIC)
-    {
-        igmLog("RESET BY THE WATCHDOG: step %02X, log step %u, card wait %02X, last cmd %08X",
-            (unsigned)watchdog_hw->scratch[1], (unsigned)(watchdog_hw->scratch[2] & 0xFF),
-            (unsigned)((watchdog_hw->scratch[2] >> 8) & 0xFF), (unsigned)watchdog_hw->scratch[3]);
     }
     else if (watchdog_hw->scratch[0] == IGM_FAULT_MAGIC)
     {
-        igmLog("RESET AFTER A FAULT: pc %08X lr %08X, last cmd %08X", (unsigned)watchdog_hw->scratch[1],
-            (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3]);
+        igmLog("RESET AFTER A FAULT: pc %08X lr %08X, last cmd %08X, reason %u", (unsigned)watchdog_hw->scratch[1],
+            (unsigned)watchdog_hw->scratch[2], (unsigned)watchdog_hw->scratch[3], (unsigned)watchdog_hw->reason);
         watchdog_hw->scratch[0] = 0;
+    }
+    else if (watchdog_hw->reason & (WATCHDOG_REASON_TIMER_BITS | WATCHDOG_REASON_FORCE_BITS))
+    {
+        igmLog("RESET BY THE WATCHDOG: step %02X, log step %u, card wait %02X, last cmd %08X, reason %u",
+            (unsigned)watchdog_hw->scratch[1], (unsigned)(watchdog_hw->scratch[2] & 0xFF),
+            (unsigned)((watchdog_hw->scratch[2] >> 8) & 0xFF), (unsigned)watchdog_hw->scratch[3],
+            (unsigned)watchdog_hw->reason);
     }
     else
     {
+        afterReset = false;
         igmLog("start");
     }
+    // what the chip did before it stopped, oldest first, eight to a line
+    if (afterReset && sFr.magic == FR_MAGIC)
+    {
+        const u32 count = sFr.idx < 32 ? sFr.idx : 32;
+        const u32 first = sFr.idx - count;
+        for (u32 i = 0; i < count; i += 8)
+        {
+            char line[100];
+            int n = snprintf(line, sizeof(line), "flight %u:", (unsigned)(first + i));
+            for (u32 k = i; k < i + 8 && k < count; k++)
+                n += snprintf(line + n, sizeof(line) - n, " %08X", (unsigned)sFr.e[(first + k) & 31]);
+            igmLog("%s", line);
+        }
+    }
+    // the recorder starts again
+    memset(&sFr, 0, sizeof(sFr));
+    sFr.magic = FR_MAGIC;
+    sFrLive = true;
 }
 
 static void viewUpdateWork(void)
@@ -804,21 +1025,7 @@ static void viewUpdateWork(void)
     if (sClosePending)
     {
         sClosePending = false;
-        const bool wasOpen = sFileOpen || sState != IGM_VIEW_NONE;
-        if (wasOpen)
-            igmLog("close requested");
-        STEP(0x41);
-        if (sFileOpen && sState != IGM_VIEW_ERROR && sTop != sPosOpenTop)
-        {
-            posSave(sPosKey, sSrc.len, sTop);
-            igmLog("place saved: %u", (unsigned)sTop);
-        }
-        STEP(0x43);
-        closeFile();
-        STEP(0x42);
-        sState = IGM_VIEW_NONE;
-        if (wasOpen)
-            igmLog("closed, no session; stack used %u", (unsigned)stackUsed());
+        doClose();
     }
     else if (sOpenPending)
     {
@@ -832,6 +1039,10 @@ static void viewUpdateWork(void)
             doMove();
         else
             sState = IGM_VIEW_NONE;
+    }
+    else if (!sSelfTestChecked)
+    {
+        selfTestPoll();
     }
     STEP(0);
     watchdogDisarm();

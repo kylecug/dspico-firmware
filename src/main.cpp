@@ -132,10 +132,13 @@ static void initSd(void)
 {
     memset(&sFatFs, 0, sizeof(sFatFs));
 
-    //try mounting 3 times
+    // try mounting up to 10 times: after a reset in the middle of a transfer the card needs a moment, and a card
+    // that is not mounted sends the chip to BOOTSEL (the log of the reset would be lost)
     bool ok = false;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 10; i++)
     {
+        if (i > 0)
+            busy_wait_ms(30);
         FRESULT mountResult = f_mount(&sFatFs, "0:", 1);
         if (mountResult == FR_OK)
         {

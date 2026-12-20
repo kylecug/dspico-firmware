@@ -9,6 +9,7 @@
 
 #include "../../common.h"
 #include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "ff.h"			/* Obtains integer types */
 #include "diskio.h"		/* Declarations of disk functions */
@@ -16,6 +17,15 @@
 
 // Where a wait for the card is (kept over a watchdog reset, the log tells it after the start): bits 8..15 of scratch 2.
 extern volatile u32 gIgmProgress;
+extern "C" void igmFr(u32 code, u32 arg); // the flight recorder (ntrCardRomGameIgmView.cpp)
+
+// The sd card driver (rp2040_sdio.cpp) needs a buffer on a 4 byte boundary: its dma writes words and the check of the
+// crc reads words, which on this processor stops with a hard fault when the address is not aligned. FatFs does not
+// care: it reads whole sectors straight into buff + the bytes it already copied from the sector before, which is not
+// aligned when the place in the file is not a multiple of four (a jump in a text). Such a transfer goes sector by
+// sector through this buffer.
+static u8 sBounce[512] __attribute__((aligned(4)));
+volatile u32 gSdUnalignedCount;
 #define IO_SPIN(n) (watchdog_hw->scratch[2] = (watchdog_hw->scratch[2] & ~0xFF00u) | ((u32)(n) << 8))
 
 /* Definitions of physical drive number for each drive */
@@ -79,10 +89,28 @@ extern "C" DRESULT __time_critical_func(disk_read) (
             // when the card is busy with something begun elsewhere (the game reads it through the pio irq) that has to be
             // worked off first: without Update() here the wait never ends, the begun read is not served by anyone
             IO_SPIN(0x51);
-            while (!gSdCard.TryReadSectorsSync(buff, sector, count))
+            if (((u32)buff & 3) == 0)
             {
-                gSdCard.Update();
-                gIgmProgress++;
+                igmFr(0x02, sector);
+                while (!gSdCard.TryReadSectorsSync(buff, sector, count))
+                {
+                    gSdCard.Update();
+                    gIgmProgress++;
+                }
+            }
+            else
+            {
+                gSdUnalignedCount++;
+                igmFr(0x03, sector);
+                for (UINT i = 0; i < count; i++)
+                {
+                    while (!gSdCard.TryReadSectorsSync(sBounce, sector + i, 1))
+                    {
+                        gSdCard.Update();
+                        gIgmProgress++;
+                    }
+                    memcpy(buff + i * 512, sBounce, 512);
+                }
             }
             gIgmProgress++;
             IO_SPIN(0);
@@ -116,10 +144,28 @@ extern "C" DRESULT disk_write (
         case DEV_SD:
         {
             IO_SPIN(0x52);
-            while (!gSdCard.TryWriteSectorsSync(buff, sector, count))
+            if (((u32)buff & 3) == 0)
             {
-                gSdCard.Update();
-                gIgmProgress++;
+                igmFr(0x04, sector);
+                while (!gSdCard.TryWriteSectorsSync(buff, sector, count))
+                {
+                    gSdCard.Update();
+                    gIgmProgress++;
+                }
+            }
+            else
+            {
+                gSdUnalignedCount++;
+                igmFr(0x05, sector);
+                for (UINT i = 0; i < count; i++)
+                {
+                    memcpy(sBounce, buff + i * 512, 512);
+                    while (!gSdCard.TryWriteSectorsSync(sBounce, sector + i, 1))
+                    {
+                        gSdCard.Update();
+                        gIgmProgress++;
+                    }
+                }
             }
             gIgmProgress++;
             IO_SPIN(0);

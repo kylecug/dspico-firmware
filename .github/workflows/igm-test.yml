@@ -17,3 +17,7 @@ jobs:
         run: /tmp/test_flow src/igm/igm.fnt test/igm/sample.txt 3 dump
       - name: The moves
         run: /tmp/test_flow src/igm/igm.fnt test/igm/sample.txt 3
+      - name: Build the test of the moves through the window of the firmware
+        run: gcc -O1 -Wall -Wextra -o /tmp/test_moves test/igm/test_moves.c src/igm/igmText.c
+      - name: Every kind of move and 200 jumps
+        run: /tmp/test_moves src/igm/igm.fnt test/igm/sample.txt
