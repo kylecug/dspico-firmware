@@ -348,9 +348,14 @@ extern "C" void usbLog_dsReleased(void)
     sDsOwnsUsb = false; // the main loop takes the port again when VBUS is there
 }
 
+// Off for now: e3658bb, which started the port when GPIO 24 read high, did not start on the DS at all (white screen
+// without the cable, "failed to mount sd card" and an unknown USB device with it). Until it is known why, the port
+// is never started; the lines still go to the buffer, and the log of the reader tells what GPIO 24 reads.
+#define USBLOG_START_ENABLED 0
+
 extern "C" void usbLog_task(void)
 {
-    if (sDsOwnsUsb)
+    if (!USBLOG_START_ENABLED || sDsOwnsUsb)
         return;
     const u32 now = time_us_32();
     if (now - sLastVbusCheck > 250000)

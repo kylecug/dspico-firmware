@@ -6,6 +6,7 @@
 #include "ntrCardRomGameIgmView.h"
 #include "igm/igmText.h"
 #include "usbLog.h"
+#include "hardware/gpio.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include "pico/time.h"
@@ -629,7 +630,13 @@ static void doOpen(void)
     logTrim();
     fsForgetCache();
     closeFile();
-    igmLog("open requested, sp %08X, bss end %08X", (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__);
+    {
+        extern u32 gMountTries;
+        extern u32 gMountFirstError;
+        igmLog("open requested, sp %08X, bss end %08X, gpio24 (vbus) %u, mounts at start %u (first error %u)",
+            (unsigned)stackPointer(), (unsigned)(u32)&__bss_end__, (unsigned)gpio_get(PIN_USB_VBUS),
+            (unsigned)gMountTries, (unsigned)gMountFirstError);
+    }
     STEP(0x11);
     const char* magic = (const char*)sOpenBuf;
     if (memcmp(magic, "IGMS", 4) != 0)
