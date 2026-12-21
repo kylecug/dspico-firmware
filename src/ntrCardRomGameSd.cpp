@@ -50,7 +50,8 @@ struct sd_write_job_t
     u32 sector;
     bool keepOpen;
 };
-static sd_write_job_t sWriteQueue[SD_WRITE_BUFS];
+static sd_write_job_t sWriteQueue[SD_WRITE_BUFS]; // a ring: sWriteFirst is the oldest
+static u32 sWriteFirst;
 static u32 sWriteQueued;
 
 enum : u32 { SD_OP_NONE, SD_OP_READ, SD_OP_WRITE };
@@ -77,14 +78,14 @@ extern "C" void __time_critical_func(ntrc_sdService)(void)
     {
         if (sWriteQueued != 0)
         {
-            const sd_write_job_t job = sWriteQueue[0];
+            const sd_write_job_t& job = sWriteQueue[sWriteFirst];
             if (gSdCard.TryBeginWriteSectors(sWriteBuf[job.buf], job.sector, 1, job.keepOpen))
             {
                 sOp = SD_OP_WRITE;
                 sOpBuf = job.buf;
                 sOpSector = job.sector;
-                for (u32 i = 1; i < sWriteQueued; i++)
-                    sWriteQueue[i - 1] = sWriteQueue[i];
+                // a ring, not a shift: the shift was a call of memmove, which lies in flash (slow in the card irq)
+                sWriteFirst = sWriteFirst + 1 == SD_WRITE_BUFS ? 0 : sWriteFirst + 1;
                 sWriteQueued--;
             }
             else
@@ -239,16 +240,19 @@ static void __scratch_y("cpu0") sdWritePayloadComplete(ntr_rom_emu_t* romEmu)
     const bool isLast = (romEmu->cmd0 & WRITE_SD_DATA_IS_LAST_FLAG) != 0;
     if (sWriteQueued < SD_WRITE_BUFS)
     {
-        sWriteQueue[sWriteQueued].buf = sWriteNext;
-        sWriteQueue[sWriteQueued].sector = romEmu->cmd1;
-        sWriteQueue[sWriteQueued].keepOpen = !isLast;
+        u32 slot = sWriteFirst + sWriteQueued;
+        if (slot >= SD_WRITE_BUFS)
+            slot -= SD_WRITE_BUFS;
+        sWriteQueue[slot].buf = sWriteNext;
+        sWriteQueue[slot].sector = romEmu->cmd1;
+        sWriteQueue[slot].keepOpen = !isLast;
         sWriteQueued++;
     }
     else
     {
         gSdProtocolErrors++; // more blocks than the DS ever sends without a poll
     }
-    sWriteNext = (sWriteNext + 1) % SD_WRITE_BUFS;
+    sWriteNext = sWriteNext + 1 == SD_WRITE_BUFS ? 0 : sWriteNext + 1;
     ntrc_sdService();
 }
 

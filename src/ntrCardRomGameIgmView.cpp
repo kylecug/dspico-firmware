@@ -999,7 +999,10 @@ extern "C" void ntrc_igmInstallFaultHandler(void)
 #define SYST_RVR (*(volatile u32*)0xE000E014)
 #define SYST_CVR (*(volatile u32*)0xE000E018)
 
-extern "C" __attribute__((used)) void igmTickC(u32* frame)
+// In ram, and below the card irq: the system tick had the highest priority (0, the default) and ran from flash. Every
+// 50 ms it could hold the card irq for a few microseconds (more on a miss of the flash cache): an answer to the DS
+// that came that late was read by the DS as 0xFF (the bus at rest). The launcher found such sectors in every launch.
+extern "C" __attribute__((used)) void __time_critical_func(igmTickC)(u32* frame)
 {
     static u32 lastProgress, still;
     (void)SYST_CSR; // reading clears the flag of the count
@@ -1026,7 +1029,7 @@ extern "C" __attribute__((used)) void igmTickC(u32* frame)
     }
 }
 
-__attribute__((naked)) static void igmTick(void)
+__attribute__((naked, section(".time_critical.igmTick"))) static void igmTick(void)
 {
     __asm volatile("mrs r0, msp\n ldr r1, =igmTickC\n bx r1\n .ltorg\n");
 }
@@ -1041,6 +1044,8 @@ static void startHangTick(void)
     vectors[15] = (u32)igmTick; // system tick
     if (vectors[15] != (u32)igmTick)
         return; // the table is not in ram: no tick, rather than a tick nobody answers
+    // the lowest priority (SHPR3 bits 31..30): the card irq (0x40) is never held by the tick
+    *(volatile u32*)0xE000ED20 = (*(volatile u32*)0xE000ED20 & 0x00FFFFFFu) | 0xC0000000u;
     SYST_RVR = 10 * 1000 * 1000 - 1; // 50 ms at 200 MHz
     SYST_CVR = 0;
     SYST_CSR = 7; // enable, interrupt, the clock of the processor
