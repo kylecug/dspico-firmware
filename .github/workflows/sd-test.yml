@@ -1,0 +1,15 @@
+name: SD commands test
+
+on:
+  push:
+    branches: [ingame-menu]
+    paths: ['src/ntrCardRomGameSd.cpp', 'test/sd/**', '.github/workflows/sd-test.yml']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sd commands of the DS against a simulated card, with and without the firmware's own use of the card
+        run: sh test/sd/run.sh 200 3000

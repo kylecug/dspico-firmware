@@ -7,139 +7,200 @@
 #include "hardware/structs/watchdog.h"
 #include "hardware/sync.h"
 
-// A read of the game that comes while the main loop uses the card (the log of the in-game menu, FatFs) is not started
-// and not a fault: it is kept here and started as soon as the card is free (by the next status poll of the game or by
-// the main loop). The game polls the status anyway, it only waits a little longer.
-static volatile bool sDeferredValid = false;
-static u8* sDeferredDst;
-static u32 sDeferredSector;
+// The sd commands of the DS (dldi/source/iointerface.c): E3 asks for a sector, E4 polls, E5 takes 512 bytes, F6E10D98
+// brings 512 bytes to write. The card is shared with the main loop of this firmware (FatFs: the log and the texts of
+// the in-game menu), so an operation of the DS may have to wait until the card is free.
+//
+// What keeps the data right (test/sd/run.sh checks it against a simulated card):
+// - reads and writes have their own buffers: a read never lands in a block that is still to be written, and a block
+//   that comes from the DS never lands in a buffer that a read is filling;
+// - a read buffer carries the number of its sector only once the read into it has finished; E4 answers "ready" for a
+//   read only when a buffer holds the sector the DS asked for (before, a status left over from a write could say ready
+//   for a read that had not even begun, and the DS took whatever the buffer held: the FAT of the card got a sector of a
+//   directory);
+// - a write makes every read buffer stale, a read into a buffer that is under way then is not used;
+// - nothing waits and nothing stops the chip: what cannot begin now is begun by ntrc_sdService, called by every
+//   command of the DS and by the main loop. The writes are begun in their order, a read after them.
+
 volatile u32 gSdDeferCount = 0;
 volatile u32 gSdRomReqs = 0; // the reads of the game (one per request): the log of the marks shows whether the game runs
+volatile u32 gSdProtocolErrors = 0; // E5 with no buffer that holds the sector asked for (should never happen)
 
-extern "C" void __time_critical_func(ntrc_sdStartDeferred)(void)
+#define SD_NO_SECTOR 0xFFFFFFFFu
+
+static u8 sReadBuf[2][512] __attribute__((aligned(4)));
+static u32 sReadTag[2] = { SD_NO_SECTOR, SD_NO_SECTOR }; // the sector each read buffer holds, finished
+static u32 sReadSector;     // the sector the DS takes next with E5
+static bool sReadWanted;    // a read of sReadWantedSector into sReadWantedBuf is to begin
+static u32 sReadWantedSector;
+static u32 sReadWantedBuf;
+static u32 sBusBuf;         // the read buffer E5 sent last (its dma may still run: never read into it next)
+
+// After "ready" the DS sends at most two blocks before it polls again (the first two of a longer write), and one block
+// may still be written then: three buffers in turn are never one that is in use.
+#define SD_WRITE_BUFS 3
+static u8 sWriteBuf[SD_WRITE_BUFS][512] __attribute__((aligned(4)));
+static u32 sWriteNext;      // the buffer the next block of the DS goes to
+struct sd_write_job_t
+{
+    u32 buf;
+    u32 sector;
+    bool keepOpen;
+};
+static sd_write_job_t sWriteQueue[SD_WRITE_BUFS];
+static u32 sWriteQueued;
+
+enum : u32 { SD_OP_NONE, SD_OP_READ, SD_OP_WRITE };
+static u32 sOp = SD_OP_NONE; // what of the DS the card does now
+static u32 sOpBuf;
+static u32 sOpSector;
+static bool sOpDiscard;     // a write came while this read was under way: its data is not used
+
+static bool sPhaseIsWrite;  // the last command of the DS was a write (E4 then reports on the writes)
+
+// Works off what is due: notes what the card finished, begins the next write, or else the read the DS waits for.
+// Called from the pio irq (the commands of the DS) and from the main loop.
+extern "C" void __time_critical_func(ntrc_sdService)(void)
 {
     const u32 irqState = save_and_disable_interrupts();
-    if (sDeferredValid && gSdCard.TryBeginReadSectors(sDeferredDst, sDeferredSector, 1))
-        sDeferredValid = false;
+    // the main loop only begins its own operations on an idle card: idle now means that ours has finished
+    if (sOp != SD_OP_NONE && gSdCard.IsReady())
+    {
+        if (sOp == SD_OP_READ && !sOpDiscard)
+            sReadTag[sOpBuf] = sOpSector;
+        sOp = SD_OP_NONE;
+    }
+    if (sOp == SD_OP_NONE)
+    {
+        if (sWriteQueued != 0)
+        {
+            const sd_write_job_t job = sWriteQueue[0];
+            if (gSdCard.TryBeginWriteSectors(sWriteBuf[job.buf], job.sector, 1, job.keepOpen))
+            {
+                sOp = SD_OP_WRITE;
+                sOpBuf = job.buf;
+                sOpSector = job.sector;
+                for (u32 i = 1; i < sWriteQueued; i++)
+                    sWriteQueue[i - 1] = sWriteQueue[i];
+                sWriteQueued--;
+            }
+            else
+            {
+                gSdDeferCount++;
+            }
+        }
+        else if (sReadWanted)
+        {
+            const u32 buf = sReadWantedBuf;
+            const u32 sector = sReadWantedSector;
+            sReadTag[buf] = SD_NO_SECTOR; // it is being overwritten
+            if (gSdCard.TryBeginReadSectors(sReadBuf[buf], sector, 1))
+            {
+                sOp = SD_OP_READ;
+                sOpBuf = buf;
+                sOpSector = sector;
+                sOpDiscard = false;
+                sReadWanted = false;
+            }
+            else
+            {
+                gSdDeferCount++;
+            }
+        }
+    }
     restore_interrupts(irqState);
+}
+
+// the old names, used by the main loop and the in-game menu
+extern "C" void ntrc_sdStartDeferred(void)
+{
+    ntrc_sdService();
 }
 
 extern "C" u32 ntrc_sdDeferredPending(void)
 {
-    return sDeferredValid ? 1 : 0;
+    return (sReadWanted || sWriteQueued != 0) ? 1 : 0;
 }
 
-static void __time_critical_func(beginReadOrDefer)(u8* dst, u32 sector)
+static bool __time_critical_func(readBufferHolding)(u32 sector, u32* buf)
 {
-    const u32 irqState = save_and_disable_interrupts();
-    if (gSdCard.TryBeginReadSectors(dst, sector, 1))
+    for (u32 i = 0; i < 2; i++)
     {
-        sDeferredValid = false;
+        if (sReadTag[i] == sector)
+        {
+            *buf = i;
+            return true;
+        }
     }
-    else
-    {
-        sDeferredDst = dst;
-        sDeferredSector = sector;
-        sDeferredValid = true;
-        gSdDeferCount++;
-    }
-    restore_interrupts(irqState);
+    return false;
 }
 
-// the places that still fault when the card is busy: the marker tells in the log after the reset which one
-#define SD_BUSY_FAULT(n) (watchdog_hw->scratch[3] = 0xB0000000u | (n))
-
-static u8 sSdSectorBuf[1024];
-static u32 sCurSdSector = 0xFFFFFFFF;
-static u32 sSdSectorBuffersSectors[2] = { 0xFFFFFFFF, 0xFFFFFFFF };
-static u32 sBufferIndex = 0;
-static u32 sReadSector;
-static bool sReadBusy = false;
-static bool sWriteBusy = false;
-static bool sNextWriteBlockQueued = false;
-static bool sNextWriteIsLast = false;
-static u32 sNextWriteSector = 0xFFFFFFFF;
+// the DS will take this sector next: make sure a read buffer gets it, never the one in `avoid`
+static void __time_critical_func(wantSector)(u32 sector, u32 avoid)
+{
+    u32 buf;
+    sReadWanted = false;
+    if (readBufferHolding(sector, &buf))
+        return;
+    if (sOp == SD_OP_READ && !sOpDiscard && sOpSector == sector)
+        return; // under way already
+    sReadWantedSector = sector;
+    sReadWantedBuf = 1 - avoid;
+    if (sOp == SD_OP_READ && sOpBuf == sReadWantedBuf)
+        sOpDiscard = true; // that buffer is wanted for something else now (the read begins after this one ends)
+    sReadWanted = true;
+}
 
 extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_noPayload(pio);
     gSdRomReqs++;
-    sCurSdSector = 0xFFFFFFFF;
+    sPhaseIsWrite = false;
     sReadSector = word;
-    if (sSdSectorBuffersSectors[sBufferIndex] != word)
-    {
-        sSdSectorBuffersSectors[0] = 0xFFFFFFFF;
-        sSdSectorBuffersSectors[1] = 0xFFFFFFFF;
-        sBufferIndex = 0;
-        beginReadOrDefer(&sSdSectorBuf[0], sReadSector);
-        sReadBusy = true;
-    }
+    // not the buffer a read of another sector is filling, else not the one that went to the bus last (its dma is over
+    // by now, as the DS sent a new command: this is only for safety)
+    const u32 avoid = (sOp == SD_OP_READ) ? sOpBuf : sBusBuf;
+    wantSector(word, avoid);
+    ntrc_sdService();
     ntrc_finishGameNoScrambleCmd1(romEmu);
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_beginWrite(pio, 4);
-
+    ntrc_sdService();
     bool sdReady;
-    if (sWriteBusy)
+    if (sPhaseIsWrite)
     {
-        sdReady = gSdCard.IsReady();
-        if (sdReady && !sNextWriteBlockQueued)
-        {
-            sWriteBusy = false;
-        }
+        // every block of the DS has begun (one may still be written: the next ones go to other buffers, and a read
+        // begins only after it)
+        sdReady = sWriteQueued == 0;
     }
     else
     {
-        if (sSdSectorBuffersSectors[sBufferIndex] == sReadSector)
-        {
-            sdReady = true;
-        }
-        else if (ntrc_sdStartDeferred(), sReadBusy && !sDeferredValid && gSdCard.IsReady())
-        {
-            sSdSectorBuffersSectors[sBufferIndex] = sReadSector;
-            sdReady = true;
-            sReadBusy = false;
-        }
-        else
-        {
-            sdReady = false;
-        }
+        u32 buf;
+        sdReady = readBufferHolding(sReadSector, &buf);
     }
-
     ntrc_writeWord(pio, sdReady ? (1 | IGM_PROBE_BITS) : 0);
     ntrc_finishGameNoScrambleCmd0(romEmu);
-
-    if (sWriteBusy && sdReady && sNextWriteBlockQueued)
-    {
-        if (!gSdCard.TryBeginWriteSectors(&sSdSectorBuf[sBufferIndex * 512], sNextWriteSector, 1, !sNextWriteIsLast))
-        {
-            SD_BUSY_FAULT(1);
-            __breakpoint();
-        }
-
-        sNextWriteBlockQueued = false;
-        sNextWriteIsLast = false;
-        sNextWriteSector = 0xFFFFFFFF;
-    }
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameGetSdDataCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_beginWrite(pio, 512);
 
-    // without scrambling to save time
-    ntrc_dmaToBus(&sSdSectorBuf[sBufferIndex * 512], 512);
-    sReadSector++;
-
-    sBufferIndex = 1 - sBufferIndex;
-
-    if (!sReadBusy)
+    u32 buf;
+    if (!readBufferHolding(sReadSector, &buf))
     {
-        beginReadOrDefer(&sSdSectorBuf[sBufferIndex * 512], sReadSector);
-        sReadBusy = true;
+        gSdProtocolErrors++; // the DS did not wait for ready: it gets what is there
+        buf = sBusBuf;
     }
+    // without scrambling to save time
+    ntrc_dmaToBus(sReadBuf[buf], 512);
+    sBusBuf = buf;
+    sReadSector++;
+    wantSector(sReadSector, buf); // the next sector, into the other buffer
+    ntrc_sdService();
 
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
@@ -159,32 +220,33 @@ extern "C" void __scratch_y("cpu0") ntrc_gameWriteSdDataCmd0(ntr_rom_emu_t* romE
     }
 
     ntrc_beginRead(pio, 512);
-    sCurSdSector = 0xFFFFFFFF;
-    sSdSectorBuffersSectors[0] = 0xFFFFFFFF;
-    sSdSectorBuffersSectors[1] = 0xFFFFFFFF;
+    // what was read may be written now: no read buffer is good any more, a read under way is not used
+    sPhaseIsWrite = true;
+    sReadTag[0] = SD_NO_SECTOR;
+    sReadTag[1] = SD_NO_SECTOR;
+    sReadWanted = false;
+    if (sOp == SD_OP_READ)
+        sOpDiscard = true;
 
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
 
 static void __scratch_y("cpu0") sdWritePayloadComplete(ntr_rom_emu_t* romEmu)
 {
-    bool isFirst = (romEmu->cmd0 & WRITE_SD_DATA_IS_FIRST_FLAG) != 0;
-    bool isLast = (romEmu->cmd0 & WRITE_SD_DATA_IS_LAST_FLAG) != 0;
-    if (isFirst)
+    const bool isLast = (romEmu->cmd0 & WRITE_SD_DATA_IS_LAST_FLAG) != 0;
+    if (sWriteQueued < SD_WRITE_BUFS)
     {
-        if (!gSdCard.TryBeginWriteSectors(sSdSectorBuf, romEmu->cmd1, 1, !isLast))
-        {
-            SD_BUSY_FAULT(2);
-            __breakpoint();
-        }
-        sWriteBusy = true;
+        sWriteQueue[sWriteQueued].buf = sWriteNext;
+        sWriteQueue[sWriteQueued].sector = romEmu->cmd1;
+        sWriteQueue[sWriteQueued].keepOpen = !isLast;
+        sWriteQueued++;
     }
     else
     {
-        sNextWriteBlockQueued = true;
-        sNextWriteIsLast = isLast;
-        sNextWriteSector = romEmu->cmd1;
+        gSdProtocolErrors++; // more blocks than the DS ever sends without a poll
     }
+    sWriteNext = (sWriteNext + 1) % SD_WRITE_BUFS;
+    ntrc_sdService();
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameWriteSdDataCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
@@ -195,24 +257,35 @@ extern "C" void __scratch_y("cpu0") ntrc_gameWriteSdDataCmd1(ntr_rom_emu_t* romE
         return;
     }
 
-    bool isFirst = (romEmu->cmd0 & WRITE_SD_DATA_IS_FIRST_FLAG) != 0;
-    if (isFirst)
-    {
-        sNextWriteBlockQueued = false;
-        sNextWriteIsLast = false;
-        sNextWriteSector = 0xFFFFFFFF;
-        sBufferIndex = 0;
-    }
-    else
-    {
-        sBufferIndex = 1 - sBufferIndex;
-    }
+    ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu, (u32*)sWriteBuf[sWriteNext], 512, sdWritePayloadComplete);
+}
 
-    ntrc_finishGameNoScrambleCmd1WithReadPayload(romEmu,
-        (u32*)&sSdSectorBuf[sBufferIndex * 512], 512, sdWritePayloadComplete);
+// The main loop is about to write the card itself (FatFs): what the read buffers hold may change. Called by disk_write.
+extern "C" void ntrc_sdForgetReads(void)
+{
+    ntrc_sdService(); // a read that has finished is noted first
+    const u32 irqState = save_and_disable_interrupts();
+    // the sector the DS takes next stays if it is read already: the DS may have been told "ready" for it, and that read
+    // ended before this write (as if the DS had taken it then). Every other buffer is stale.
+    for (u32 i = 0; i < 2; i++)
+        if (sPhaseIsWrite || sReadTag[i] != sReadSector)
+            sReadTag[i] = SD_NO_SECTOR;
+    if (sOp == SD_OP_READ)
+        sOpDiscard = true;
+    if (!sPhaseIsWrite)
+        wantSector(sReadSector, sBusBuf); // nothing happens if it is kept; else it is read again, after the write
+    restore_interrupts(irqState);
 }
 
 #ifdef ENABLE_R4_MODE
+
+// R4 mode (its own dldi): one buffer, one sector at a time, as before
+static u8 sSdSectorBuf[512] __attribute__((aligned(4)));
+static u32 sCurSdSector = 0xFFFFFFFF;
+
+// the places that still fault when the card is busy: the marker tells in the log after the reset which one
+#define SD_BUSY_FAULT(n) (watchdog_hw->scratch[3] = 0xB0000000u | (n))
+
 
 extern "C" void __scratch_y("cpu0") ntrc_gameR4StartSdReadCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
@@ -233,8 +306,8 @@ extern "C" void __scratch_y("cpu0") ntrc_gameR4StartSdReadCmd0(ntr_rom_emu_t* ro
                 __breakpoint();
             }
             sCurSdSector = sector;
-            sSdSectorBuffersSectors[0] = 0xFFFFFFFF;
-            sSdSectorBuffersSectors[1] = 0xFFFFFFFF;
+            sReadTag[0] = SD_NO_SECTOR;
+            sReadTag[1] = SD_NO_SECTOR;
         }
     }
     ntrc_writeWord(pio, result);
@@ -252,11 +325,8 @@ extern "C" void __scratch_y("cpu0") ntrc_gameR4StartSdWriteCmd0(ntr_rom_emu_t* r
 {
     ntrc_beginRead(pio, 512);
     sCurSdSector = 0xFFFFFFFF;
-    sSdSectorBuffersSectors[0] = 0xFFFFFFFF;
-    sSdSectorBuffersSectors[1] = 0xFFFFFFFF;
-    sNextWriteBlockQueued = false;
-    sNextWriteIsLast = false;
-    sNextWriteSector = 0xFFFFFFFF;
+    sReadTag[0] = SD_NO_SECTOR;
+    sReadTag[1] = SD_NO_SECTOR;
     ntrc_finishGameNoScrambleCmd0(romEmu);
 }
 

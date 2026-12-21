@@ -18,6 +18,7 @@
 // Where a wait for the card is (kept over a watchdog reset, the log tells it after the start): bits 8..15 of scratch 2.
 extern volatile u32 gIgmProgress;
 extern "C" void igmFr(u32 code, u32 arg); // the flight recorder (ntrCardRomGameIgmView.cpp)
+extern "C" void ntrc_sdForgetReads(void); // the read buffers of the DS (ntrCardRomGameSd.cpp)
 
 // The sd card driver (rp2040_sdio.cpp) needs a buffer on a 4 byte boundary: its dma writes words and the check of the
 // crc reads words, which on this processor stops with a hard fault when the address is not aligned. FatFs does not
@@ -169,6 +170,8 @@ extern "C" DRESULT disk_write (
             }
             gIgmProgress++;
             IO_SPIN(0);
+            // what the DS read before may have changed: its read buffers must not serve it again
+            ntrc_sdForgetReads();
             return RES_OK;
         }
     }
