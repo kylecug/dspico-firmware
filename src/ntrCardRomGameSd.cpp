@@ -155,9 +155,16 @@ static void __time_critical_func(wantSector)(u32 sector, u32 avoid)
     sReadWanted = true;
 }
 
+// The answers must be on the bus at once: the dldi of the DS waits 4 clocks (0.6 us) for the status word and for the
+// data. An answer that comes later is read by the DS as the bus at rest, 0xFF: a status of 0xFFFFFFFF says "ready"
+// (bit 0) and the data that follows is 0xFF too. So every handler puts its answer out first, from what is known at
+// that moment, and does the bookkeeping (ntrc_sdService) after it. (32eb9a0 and the deferred reads of 7a016ad did it
+// before: the launcher found sectors of 0xFF read back after a write, 4 to 46 in each launch.)
+
 extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_noPayload(pio);
+    ntrc_finishGameNoScrambleCmd1(romEmu);
     gSdRomReqs++;
     sPhaseIsWrite = false;
     sReadSector = word;
@@ -166,13 +173,11 @@ extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu
     const u32 avoid = (sOp == SD_OP_READ) ? sOpBuf : sBusBuf;
     wantSector(word, avoid);
     ntrc_sdService();
-    ntrc_finishGameNoScrambleCmd1(romEmu);
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_beginWrite(pio, 4);
-    ntrc_sdService();
     bool sdReady;
     if (sPhaseIsWrite)
     {
@@ -182,31 +187,28 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
     }
     else
     {
-        u32 buf;
-        sdReady = readBufferHolding(sReadSector, &buf);
+        // a buffer holds the sector (marked by ntrc_sdService when its read ended: the poll after that one says so)
+        sdReady = sReadTag[0] == sReadSector || sReadTag[1] == sReadSector;
     }
     ntrc_writeWord(pio, sdReady ? (1 | IGM_PROBE_BITS) : 0);
     ntrc_finishGameNoScrambleCmd0(romEmu);
+    ntrc_sdService();
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameGetSdDataCmd0(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_beginWrite(pio, 512);
-
-    u32 buf;
-    if (!readBufferHolding(sReadSector, &buf))
-    {
-        gSdProtocolErrors++; // the DS did not wait for ready: it gets what is there
-        buf = sBusBuf;
-    }
+    const u32 sector = sReadSector;
+    const u32 buf = sReadTag[0] == sector ? 0 : sReadTag[1] == sector ? 1 : sBusBuf;
     // without scrambling to save time
     ntrc_dmaToBus(sReadBuf[buf], 512);
-    sBusBuf = buf;
-    sReadSector++;
-    wantSector(sReadSector, buf); // the next sector, into the other buffer
-    ntrc_sdService();
-
     ntrc_finishGameNoScrambleCmd0(romEmu);
+    if (sReadTag[buf] != sector)
+        gSdProtocolErrors++; // the DS did not wait for ready: it got what was there
+    sBusBuf = buf;
+    sReadSector = sector + 1;
+    wantSector(sector + 1, buf); // the next sector, into the other buffer
+    ntrc_sdService();
 }
 
 extern "C" void __scratch_y("cpu0") ntrc_gameGetSdDataCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
