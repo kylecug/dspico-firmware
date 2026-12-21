@@ -187,10 +187,18 @@ static void fsForgetCache(void)
         sFatFs.winsect = (LBA_t)(~(LBA_t)0);
 }
 
-static void logAppend(const char* line)
+// The card is the DS's while a game runs: the game reads it through this firmware at any moment, and a write of the
+// main loop at the same time gave the game (and the launcher) wrong sectors (test/sd shows it; a FAT got a directory
+// sector twice, games froze after the reader). So the main loop writes the card only inside a session of the reader,
+// while the DS waits for the answer to OPEN or to a move: the game is paused then and reads nothing. Every other line
+// waits in RAM and goes out with the next session.
+static bool sCardWindow;           // inside doOpen / doMove
+static char sLogRam[4096];         // lines that wait for the next session
+static u32 sLogRamUsed;
+static u32 sLogRamLost;            // bytes that found no room
+
+static void logWrite(const char* text, u32 length)
 {
-    if (!sIsSdCardMounted)
-        return;
     fsForgetCache();
     LOGSTEP(1);
     if (f_open(&sLogFile, "0:/igm.log", FA_WRITE | FA_OPEN_APPEND) != FR_OK)
@@ -201,11 +209,48 @@ static void logAppend(const char* line)
     LOGSTEP(2);
     gIgmProgress++;
     UINT written;
-    f_write(&sLogFile, line, (UINT)strlen(line), &written);
+    f_write(&sLogFile, text, (UINT)length, &written);
     LOGSTEP(3);
     f_close(&sLogFile);
     LOGSTEP(0);
     watchdogFeed();
+}
+
+// what waited in RAM goes to the card (only in the window)
+static void logFlush(void)
+{
+    if (!sCardWindow || !sIsSdCardMounted || sLogRamUsed == 0)
+        return;
+    if (sLogRamLost)
+    {
+        char note[64];
+        int n = snprintf(note, sizeof(note), "(%u bytes of the log were lost: no room while the game ran)\n",
+            (unsigned)sLogRamLost);
+        logWrite(note, (u32)n);
+        sLogRamLost = 0;
+    }
+    logWrite(sLogRam, sLogRamUsed);
+    sLogRamUsed = 0;
+}
+
+static void logAppend(const char* line)
+{
+    const u32 length = (u32)strlen(line);
+    if (sCardWindow && sIsSdCardMounted)
+    {
+        logFlush();
+        logWrite(line, length);
+        return;
+    }
+    if (sLogRamUsed + length <= sizeof(sLogRam))
+    {
+        memcpy(sLogRam + sLogRamUsed, line, length);
+        sLogRamUsed += length;
+    }
+    else
+    {
+        sLogRamLost += length;
+    }
 }
 
 static bool sQuiet; // the self test keeps the log short: only what it writes itself (stLog) goes in
@@ -763,6 +808,12 @@ static void doMove(void)
     draw();
     STEP(0x32);
     igmLog("moved: top %u next %u", (unsigned)sTop, (unsigned)sView.next);
+    // the reading place is kept now, while the DS waits: at the close the game runs again
+    if (sTop != sPosOpenTop)
+    {
+        posSave(sPosKey, sSrc.len, sTop);
+        sPosOpenTop = sTop;
+    }
     sState = IGM_VIEW_READY;
 }
 
@@ -773,11 +824,7 @@ static void doClose(void)
     if (wasOpen)
         igmLog("close requested");
     STEP(0x41);
-    if (sFileOpen && sState != IGM_VIEW_ERROR && sTop != sPosOpenTop)
-    {
-        posSave(sPosKey, sSrc.len, sTop);
-        igmLog("place saved: %u", (unsigned)sTop);
-    }
+    // (the place was saved after the last move: nothing is written to the card here, the game runs again)
     STEP(0x43);
     closeFile();
     STEP(0x42);
@@ -1101,16 +1148,22 @@ static void viewUpdateWork(void)
     else if (sOpenPending)
     {
         sOpenPending = false;
+        sCardWindow = true; // the DS waits for the answer: the card is ours
+        logFlush();
         selfTestPoll();
         doOpen();
+        sCardWindow = false;
     }
     else if (sMovePending)
     {
         sMovePending = false;
+        sCardWindow = true;
+        logFlush();
         if (sFileOpen)
             doMove();
         else
             sState = IGM_VIEW_NONE;
+        sCardWindow = false;
     }
     STEP(0);
     watchdogDisarm();
