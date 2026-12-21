@@ -59,6 +59,11 @@ static bool sWriteBusy = false;
 static bool sNextWriteBlockQueued = false;
 static bool sNextWriteIsLast = false;
 static u32 sNextWriteSector = 0xFFFFFFFF;
+// a second block that came while the first still waited for the card (only when the main loop had the card at the
+// start of a write of several blocks): it is begun after the first
+static bool sNext2Queued = false;
+static bool sNext2IsLast = false;
+static u32 sNext2Sector = 0xFFFFFFFF;
 
 extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
@@ -84,7 +89,8 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
     bool sdReady;
     if (sWriteBusy)
     {
-        sdReady = gSdCard.IsReady();
+        // with two blocks waiting the DS must not send a third yet: both buffers are in use
+        sdReady = gSdCard.IsReady() && !sNext2Queued;
         if (sdReady && !sNextWriteBlockQueued)
         {
             sWriteBusy = false;
@@ -111,17 +117,21 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
     ntrc_writeWord(pio, sdReady ? (1 | IGM_PROBE_BITS) : 0);
     ntrc_finishGameNoScrambleCmd0(romEmu);
 
-    if (sWriteBusy && sdReady && sNextWriteBlockQueued)
+    if (sWriteBusy && sNextWriteBlockQueued && gSdCard.IsReady())
     {
-        if (!gSdCard.TryBeginWriteSectors(&sSdSectorBuf[sBufferIndex * 512], sNextWriteSector, 1, !sNextWriteIsLast))
+        // the card may have been taken by the main loop (FatFs) in the meantime: then the block stays queued and the
+        // next poll begins it (before, this stopped the chip)
+        // with a second block waiting, the first one is in the other buffer
+        const u32 buffer = sNext2Queued ? 1 - sBufferIndex : sBufferIndex;
+        if (gSdCard.TryBeginWriteSectors(&sSdSectorBuf[buffer * 512], sNextWriteSector, 1, !sNextWriteIsLast))
         {
-            SD_BUSY_FAULT(1);
-            __breakpoint();
+            sNextWriteBlockQueued = sNext2Queued;
+            sNextWriteIsLast = sNext2IsLast;
+            sNextWriteSector = sNext2Sector;
+            sNext2Queued = false;
+            sNext2IsLast = false;
+            sNext2Sector = 0xFFFFFFFF;
         }
-
-        sNextWriteBlockQueued = false;
-        sNextWriteIsLast = false;
-        sNextWriteSector = 0xFFFFFFFF;
     }
 }
 
@@ -172,12 +182,21 @@ static void __scratch_y("cpu0") sdWritePayloadComplete(ntr_rom_emu_t* romEmu)
     bool isLast = (romEmu->cmd0 & WRITE_SD_DATA_IS_LAST_FLAG) != 0;
     if (isFirst)
     {
+        sWriteBusy = true;
         if (!gSdCard.TryBeginWriteSectors(sSdSectorBuf, romEmu->cmd1, 1, !isLast))
         {
-            SD_BUSY_FAULT(2);
-            __breakpoint();
+            // the main loop uses the card (the log of the in-game menu): the block waits in the queue and the status
+            // poll of the DS begins it when the card is free (before, this stopped the chip: the DS hung)
+            sNextWriteBlockQueued = true;
+            sNextWriteIsLast = isLast;
+            sNextWriteSector = romEmu->cmd1;
         }
-        sWriteBusy = true;
+    }
+    else if (sNextWriteBlockQueued)
+    {
+        sNext2Queued = true;
+        sNext2IsLast = isLast;
+        sNext2Sector = romEmu->cmd1;
     }
     else
     {
@@ -201,6 +220,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameWriteSdDataCmd1(ntr_rom_emu_t* romE
         sNextWriteBlockQueued = false;
         sNextWriteIsLast = false;
         sNextWriteSector = 0xFFFFFFFF;
+        sNext2Queued = false;
         sBufferIndex = 0;
     }
     else
