@@ -172,9 +172,10 @@ extern "C" void __scratch_y("cpu0") ntrc_gameGetSdStatCmd0(ntr_rom_emu_t* romEmu
     bool sdReady;
     if (sPhaseIsWrite)
     {
-        // every block of the DS has begun (one may still be written: the next ones go to other buffers, and a read
-        // begins only after it)
-        sdReady = sWriteQueued == 0;
+        // every block of the DS is written, as the original firmware answers: not when it has only begun. (32eb9a0
+        // said ready once the last block had begun: the launcher's read back of a sector it had just written then
+        // came back wrong, 35 in its card test; 7a016ad, which waits for the end of the write, 0.)
+        sdReady = sWriteQueued == 0 && sOp != SD_OP_WRITE;
     }
     else
     {
