@@ -5,6 +5,7 @@
 #include "ntrCardRomGameNoScramble.h"
 #include "ntrCardRomGameIgmView.h"
 #include "igm/igmText.h"
+#include "usbLog.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include "pico/time.h"
@@ -189,6 +190,10 @@ static void fsForgetCache(void)
 
 static void logAppend(const char* line)
 {
+    // every line goes to the USB log; to the card only when no PC listens (the card is the DS's)
+    usbLog_write(line, (u32)strlen(line));
+    if (gUsbLogListening)
+        return;
     if (!sIsSdCardMounted)
         return;
     fsForgetCache();
@@ -368,7 +373,7 @@ extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, 
         // a mark of the arm7 of the loader: it needs no block of memory, only a command. The log gets a line, nothing else
         // changes (at most 64 of them: a game that stands in a loop would fill the log)
         static u32 marks;
-        if (marks < 64)
+        if (marks < 64 || gUsbLogListening) // over USB there is no limit: nothing is written to the card
         {
             marks++;
             const u8 next = (sLogHead + 1) & 15;

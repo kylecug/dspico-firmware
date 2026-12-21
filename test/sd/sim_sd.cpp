@@ -169,19 +169,38 @@ void ntrc_gameCmd0Dummy(ntr_rom_emu_t*, u32, pio_hw_t*) { fail("a command was no
 void ntrc_gameCmd1Unknown(ntr_rom_emu_t*, u32, pio_hw_t*) { fail("a command was not taken"); }
 
 // ---- the main loop of the firmware: some steps between two commands of the DS
+extern "C" volatile bool gSdFirmwareWaits;
+static bool sOwnWaiting;  // the main loop waits for the card (disk_read/disk_write)
+static bool sOwnIsWrite;
+static int sOwnWaitSteps;
+
 static void mainLoop(int steps)
 {
     for (int i = 0; i < steps; i++)
     {
         ntrc_sdStartDeferred();
-        if (sIgm && gSdCard.IsReady() && rnd(8) == 0)
+        if (sIgm && !sOwnWaiting && rnd(8) == 0)
         {
-            // the firmware's own use: FatFs writes or reads a sector of its own (igm.log)
+            // the firmware's own use: FatFs writes or reads a sector of its own (igm.log), waiting for the card
+            sOwnWaiting = true;
+            sOwnIsWrite = rnd(2) != 0;
+            sOwnWaitSteps = 0;
+            gSdFirmwareWaits = true;
+        }
+        if (sOwnWaiting)
+        {
             fill(sOwnBuf, OWN_SECTOR, 1);
-            if (rnd(2))
-                gSdCard.TryBeginWriteSectors(sOwnBuf, OWN_SECTOR, 1, false);
-            else
-                gSdCard.TryBeginReadSectors(sOwnBuf, OWN_SECTOR, 1);
+            bool begun = sOwnIsWrite ? gSdCard.TryBeginWriteSectors(sOwnBuf, OWN_SECTOR, 1, false)
+                                     : gSdCard.TryBeginReadSectors(sOwnBuf, OWN_SECTOR, 1);
+            if (begun)
+            {
+                sOwnWaiting = false;
+                gSdFirmwareWaits = false;
+            }
+            else if (++sOwnWaitSteps > 200)
+            {
+                fail("the main loop of the firmware never gets the card (the DS keeps it busy)");
+            }
         }
         gSdCard.Update();
     }

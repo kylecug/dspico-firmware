@@ -25,6 +25,9 @@
 volatile u32 gSdDeferCount = 0;
 volatile u32 gSdRomReqs = 0; // the reads of the game (one per request): the log of the marks shows whether the game runs
 volatile u32 gSdProtocolErrors = 0; // E5 with no buffer that holds the sector asked for (should never happen)
+// set by disk_read/disk_write while the main loop waits for the card: no new operation of the DS begins then, so the
+// main loop gets the card as soon as the one under way is done (a game that reads all the time could keep it from it)
+volatile bool gSdFirmwareWaits = false;
 
 #define SD_NO_SECTOR 0xFFFFFFFFu
 
@@ -70,7 +73,7 @@ extern "C" void __time_critical_func(ntrc_sdService)(void)
             sReadTag[sOpBuf] = sOpSector;
         sOp = SD_OP_NONE;
     }
-    if (sOp == SD_OP_NONE)
+    if (sOp == SD_OP_NONE && !gSdFirmwareWaits)
     {
         if (sWriteQueued != 0)
         {

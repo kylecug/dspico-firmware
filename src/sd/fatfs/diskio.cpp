@@ -19,6 +19,7 @@
 extern volatile u32 gIgmProgress;
 extern "C" void igmFr(u32 code, u32 arg); // the flight recorder (ntrCardRomGameIgmView.cpp)
 extern "C" void ntrc_sdForgetReads(void); // the read buffers of the DS (ntrCardRomGameSd.cpp)
+extern "C" volatile bool gSdFirmwareWaits; // no new operation of the DS begins while this waits for the card
 
 // The sd card driver (rp2040_sdio.cpp) needs a buffer on a 4 byte boundary: its dma writes words and the check of the
 // crc reads words, which on this processor stops with a hard fault when the address is not aligned. FatFs does not
@@ -93,11 +94,13 @@ extern "C" DRESULT __time_critical_func(disk_read) (
             if (((u32)buff & 3) == 0)
             {
                 igmFr(0x02, sector);
+                gSdFirmwareWaits = true;
                 while (!gSdCard.TryReadSectorsSync(buff, sector, count))
                 {
                     gSdCard.Update();
                     gIgmProgress++;
                 }
+                gSdFirmwareWaits = false;
             }
             else
             {
@@ -105,11 +108,13 @@ extern "C" DRESULT __time_critical_func(disk_read) (
                 igmFr(0x03, sector);
                 for (UINT i = 0; i < count; i++)
                 {
+                    gSdFirmwareWaits = true;
                     while (!gSdCard.TryReadSectorsSync(sBounce, sector + i, 1))
                     {
                         gSdCard.Update();
                         gIgmProgress++;
                     }
+                    gSdFirmwareWaits = false;
                     memcpy(buff + i * 512, sBounce, 512);
                 }
             }
@@ -148,11 +153,13 @@ extern "C" DRESULT disk_write (
             if (((u32)buff & 3) == 0)
             {
                 igmFr(0x04, sector);
+                gSdFirmwareWaits = true;
                 while (!gSdCard.TryWriteSectorsSync(buff, sector, count))
                 {
                     gSdCard.Update();
                     gIgmProgress++;
                 }
+                gSdFirmwareWaits = false;
             }
             else
             {
@@ -161,11 +168,13 @@ extern "C" DRESULT disk_write (
                 for (UINT i = 0; i < count; i++)
                 {
                     memcpy(sBounce, buff + i * 512, 512);
+                    gSdFirmwareWaits = true;
                     while (!gSdCard.TryWriteSectorsSync(sBounce, sector + i, 1))
                     {
                         gSdCard.Update();
                         gIgmProgress++;
                     }
+                    gSdFirmwareWaits = false;
                 }
             }
             gIgmProgress++;

@@ -18,6 +18,7 @@
 #include "r4.h"
 #include "sd/SdCard.h"
 #include "scramblerRing.h"
+#include "usbLog.h"
 #include "pico/bootrom.h"
 #include "hardware/xosc.h"
 #include "powerSaving.h"
@@ -128,17 +129,23 @@ void __scratch_x("cpu1") core1_entry(void)
     }
 }
 
+u32 gMountTries;      // for the log: how many mounts it took at the start
+u32 gMountFirstError; // and what the first one that failed said
+
 static void initSd(void)
 {
     memset(&sFatFs, 0, sizeof(sFatFs));
 
-    // try mounting up to 10 times: after a reset in the middle of a transfer the card needs a moment, and a card
-    // that is not mounted sends the chip to BOOTSEL (the log of the reset would be lost)
+    // try mounting up to 20 times over about a second: after a reset in the middle of a transfer, or at power on, the
+    // card needs a moment, and a card that is not mounted sends the chip to BOOTSEL: the DS shows a white screen.
+    // "No file system" is tried again too: it is also what a sector 0 that was read wrong says (before, one such read
+    // was enough for BOOTSEL).
     bool ok = false;
-    for (int i = 0; i < 10; i++)
+    for (int i = 0; i < 20; i++)
     {
         if (i > 0)
-            busy_wait_ms(30);
+            busy_wait_ms(50);
+        gMountTries = i + 1;
         FRESULT mountResult = f_mount(&sFatFs, "0:", 1);
         if (mountResult == FR_OK)
         {
@@ -146,10 +153,9 @@ static void initSd(void)
             sIsSdCardMounted = true;
             break;
         }
-        else if (mountResult == FR_NO_FILESYSTEM)
-        {
-            break;
-        }
+        if (gMountFirstError == 0)
+            gMountFirstError = (u32)mountResult;
+        memset(&sFatFs, 0, sizeof(sFatFs));
     }
     if (!ok)
     {
@@ -254,7 +260,7 @@ static inline void earlyGpioInit(void)
 
     // Disable all unused GPIO inputs. Saves a little power.
 #if 1
-    uint32_t usedPins = NTRC_PIN_MASK | SDIO_PIN_MASK | DEV_UART_PIN_MASK;
+    uint32_t usedPins = NTRC_PIN_MASK | SDIO_PIN_MASK | DEV_UART_PIN_MASK | (1u << PIN_USB_VBUS); // VBUS: the USB log
     for(uint32_t i = 0; i < NUM_BANK0_GPIOS; i++)
     {
         if(!(usedPins & 1u))
@@ -280,6 +286,7 @@ static void mainLoop(void)
         gSdCard.Update();
         ntrc_igmUpdate();
         ntrc_igmViewUpdate();
+        usbLog_task();
     #ifdef ENABLE_R4_MODE
         ntrc_gameR4Update();
     #endif
@@ -383,6 +390,14 @@ int __time_critical_func(main)()
     resetNtrCard();
     sIsSdCardMounted = false;
     initSd();
+    {
+        // the first line of the USB log (kept until a PC listens)
+        char line[96];
+        int n = snprintf(line, sizeof(line), "%8u fw: start, sd %s after %u mounts (first error %u), vbus %u\n",
+            (unsigned)(time_us_32() / 1000), sIsSdCardMounted ? "mounted" : "NOT mounted", (unsigned)gMountTries,
+            (unsigned)gMountFirstError, (unsigned)gpio_get(PIN_USB_VBUS));
+        usbLog_write(line, (u32)n);
+    }
     ntrc_igmInstallFaultHandler();
     ntrc_igmBootReport();
 

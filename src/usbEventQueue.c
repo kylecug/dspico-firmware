@@ -4,8 +4,14 @@
 
 static usb_event_queue_t sUsbEventQueue;
 
+// true while the firmware itself has the USB port (usbLog.cpp): its events are no business of the DS, the card irq
+// line must stay low (a game would take it as an interrupt of its card)
+volatile bool gUsbEventsNoCardIrq;
+
 static void setCartridgeIrqState(bool asserted)
 {
+    if (gUsbEventsNoCardIrq)
+        asserted = false;
     gpio_put(PIN_IRQ, asserted);
 }
 

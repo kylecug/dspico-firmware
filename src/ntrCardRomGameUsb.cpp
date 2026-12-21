@@ -6,6 +6,7 @@
 #include "usbEventQueue.h"
 #include "powerSaving.h"
 #include "ntrCardRomGameUsb.h"
+#include "usbLog.h"
 
 static u8 sUsbDataBuffers[32][1024] alignas(4);
 static bool sUsbActive;
@@ -19,6 +20,7 @@ extern "C" void __scratch_y("cpu0") ntrc_gameReqUsbCommandCmd1(ntr_rom_emu_t* ro
     {
         case USB_SUB_COMMAND_INIT:
         {
+            usbLog_dsTakes(); // the firmware's own serial port lets go first
             pwr_disableUsbPowerSaving();
             dcd_init(0, nullptr);
             sUsbActive = true;
@@ -98,6 +100,8 @@ extern "C" void __scratch_y("cpu0") ntrc_gameReqUsbCommandCmd1(ntr_rom_emu_t* ro
             dcd_deinit(0);
             usb_clearEventQueue();
             pwr_enableUsbPowerSaving();
+            sUsbActive = false;
+            usbLog_dsReleased();
             break;
         }
         case USB_SUB_COMMAND_BEGIN_TRANSFER:
@@ -202,8 +206,10 @@ extern "C" void ntrc_resetUsb(void)
         usb_hw->main_ctrl = USB_MAIN_CTRL_CONTROLLER_EN_RESET;
         usb_hw->sie_ctrl = 0;
         usb_hw->inte = 0;
+        dcd_deinit(0); // removes the irq handler: the next dcd_init adds it again
         usb_clearEventQueue();
         pwr_enableUsbPowerSaving();
         sUsbActive = false;
+        usbLog_dsReleased();
     }
 }

@@ -382,6 +382,10 @@ static void __tusb_irq_path_func(dcd_rp2040_irq)(void) {
 #define PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY 0xff
 #endif
 
+// the shared handler is added once and removed once: dcd_init after a reset of the DS without dcd_deinit added it a
+// second time (the known crash of the firmware when USB is used again after a reset)
+static bool _irq_handler_added = false;
+
 bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   (void) rh_init;
   assert(rhport == 0);
@@ -396,7 +400,10 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   usb_hw->pwr = USB_USB_PWR_VBUS_DETECT_BITS | USB_USB_PWR_VBUS_DETECT_OVERRIDE_EN_BITS;
 #endif
 
-  irq_add_shared_handler(USBCTRL_IRQ, dcd_rp2040_irq, PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
+  if (!_irq_handler_added) {
+    irq_add_shared_handler(USBCTRL_IRQ, dcd_rp2040_irq, PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
+    _irq_handler_added = true;
+  }
 
   // Init control endpoints
   tu_memclr(hw_endpoints[0], 2 * sizeof(hw_endpoint_t));
@@ -426,7 +433,11 @@ bool dcd_deinit(uint8_t rhport) {
   (void) rhport;
 
   reset_non_control_endpoints();
-  irq_remove_handler(USBCTRL_IRQ, dcd_rp2040_irq);
+  if (_irq_handler_added) {
+    irq_set_enabled(USBCTRL_IRQ, false);
+    irq_remove_handler(USBCTRL_IRQ, dcd_rp2040_irq);
+    _irq_handler_added = false;
+  }
 
   // reset usb hardware into initial state
   reset_block(RESETS_RESET_USBCTRL_BITS);

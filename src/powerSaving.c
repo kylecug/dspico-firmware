@@ -60,8 +60,12 @@ void pwr_initPowerSaving(void)
     initDeepSleep();
 }
 
+extern volatile bool gUsbLogActive; // usbLog.cpp
+
 void pwr_enableAfterBootPowerSaving(void)
 {
+    if (gUsbLogActive)
+        return; // the log goes over USB: its clocks and its memory stay on
     hw_set_bits(&syscfg_hw->mempowerdown, SYSCFG_MEMPOWERDOWN_USB_BITS);
     hw_clear_bits(&clocks_hw->wake_en1,
         CLOCKS_WAKE_EN1_CLK_USB_USBCTRL_BITS |

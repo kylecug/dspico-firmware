@@ -44,6 +44,8 @@ add_executable(DSpico
   src/igm/igmFont.S
   src/ntrCardRomGameR4.cpp
   src/ntrCardRomGameUsb.cpp
+  src/usbLog.cpp
+  src/usbLog.h
   src/ntrCardRomGameUsb.h
   src/usbEventQueue.c
   src/usbEventQueue.h
