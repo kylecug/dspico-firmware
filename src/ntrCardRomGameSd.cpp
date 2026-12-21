@@ -14,6 +14,7 @@ static volatile bool sDeferredValid = false;
 static u8* sDeferredDst;
 static u32 sDeferredSector;
 volatile u32 gSdDeferCount = 0;
+volatile u32 gSdRomReqs = 0; // the reads of the game (one per request): the log of the marks shows whether the game runs
 
 extern "C" void __time_critical_func(ntrc_sdStartDeferred)(void)
 {
@@ -62,6 +63,7 @@ static u32 sNextWriteSector = 0xFFFFFFFF;
 extern "C" void __scratch_y("cpu0") ntrc_gameReqSdReadCmd1(ntr_rom_emu_t* romEmu, u32 word, pio_hw_t* pio)
 {
     ntrc_noPayload(pio);
+    gSdRomReqs++;
     sCurSdSector = 0xFFFFFFFF;
     sReadSector = word;
     if (sSdSectorBuffersSectors[sBufferIndex] != word)

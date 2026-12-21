@@ -31,6 +31,7 @@ extern "C" void ntrc_sdStartDeferred(void);
 extern "C" u32 ntrc_sdDeferredPending(void);
 extern FATFS sFatFs;
 extern volatile u32 gSdDeferCount;
+extern volatile u32 gSdRomReqs;
 extern volatile u32 gSdUnalignedCount;
 extern "C" const u8 gIgmFont[];
 // (an assembler constant, not a variable: its address is the size, as gDefaultRomSize of romData.h)
@@ -379,6 +380,18 @@ extern "C" void __time_critical_func(ntrc_igmStatusCmd0)(ntr_rom_emu_t* romEmu, 
                 slot[2] = 0x4B52414Du; // 'MARK'
                 slot[3] = (word >> 8) & 0xFFFF;
                 sLogHead = next;
+                // behind each mark the count of the reads of the game: when it goes up between two marks the game
+                // is running, when it stands the game is stopped
+                const u8 next2 = (sLogHead + 1) & 15;
+                if (next2 != sLogTail)
+                {
+                    u32* slot2 = sLogRing[sLogHead];
+                    slot2[0] = 0x4C4D4749u; // 'IGML'
+                    slot2[1] = 2;
+                    slot2[2] = 0x51455252u; // 'RREQ'
+                    slot2[3] = gSdRomReqs;
+                    sLogHead = next2;
+                }
             }
         }
         ntrc_beginWrite(pio, 4);
